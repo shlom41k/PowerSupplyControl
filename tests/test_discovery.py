@@ -1,0 +1,162 @@
+import unittest
+
+from src.power_supply_control.discovery import identify_device
+from src.power_supply_control.identity import DeviceIdentity
+from src.power_supply_control.registry import DeviceRegistry, UnsupportedDevice
+from src.power_supply_control.transport.base import TransportError, TransportTimeout
+from src.power_supply_control.transport.serial_transport import SerialSettings, SerialTransport
+
+
+class FakeSerial:
+    """A deterministic serial test double; never opens physical hardware."""
+    def __init__(self, reply=b"Agilent Technologies,E3645A,MY00001,1.0\r\n",
+                 write_failure=False, short_write=False, open_failure=False, **kwargs):
+        self.reply = reply
+        self.pending = bytearray()
+        self.writes = []
+        self.is_open = False
+        self.closed = False
+        self.write_failure = write_failure
+        self.short_write = short_write
+        self.open_failure = open_failure
+        self.kwargs = kwargs
+        self.port = kwargs["port"]
+        self.timeout = kwargs["timeout"]
+
+    def open(self):
+        if self.open_failure:
+            raise OSError("port busy")
+        self.is_open = True
+
+    def close(self):
+        self.closed = True
+        self.is_open = False
+
+    def reset_input_buffer(self):
+        self.pending.clear()
+
+    def write(self, data):
+        if self.write_failure:
+            raise OSError("disconnected")
+        self.writes.append(data)
+        if data == b"*IDN?\n":
+            self.pending.extend(self.reply)
+        return len(data) - int(self.short_write)
+
+    def read(self, length):
+        if not self.pending:
+            return b""
+        result = bytes(self.pending[:length])
+        del self.pending[:length]
+        return result
+
+
+def build(reply=b"Agilent Technologies,E3645A,MY00001,1.0\n", **options):
+    created = []
+    def factory(**kwargs):
+        fake = FakeSerial(reply, **options, **kwargs)
+        created.append(fake)
+        return fake
+    return SerialTransport(SerialSettings("COM4", timeout=0.025),
+                           serial_factory=factory), created
+
+
+class DiscoveryTests(unittest.TestCase):
+    def setUp(self):
+        self.registry = DeviceRegistry()
+
+    def test_e3645a(self):
+        t, created = build()
+        d = identify_device(t, self.registry)
+        self.assertEqual(d.profile.family, "E364xA")
+        self.assertEqual(d.profile.memory_locations, 5)
+        self.assertEqual(d.profile.high_voltage, 60)
+        self.assertEqual(created[0].writes, [b"SYST:REM\n", b"*IDN?\n", b"SYST:LOC\n"])
+        self.assertTrue(created[0].closed)
+
+    def test_e3634a_legacy_vendor_crlf(self):
+        t, created = build(b" HEWLETT-PACKARD , e3634a , 0 , 1.0-2.0\r\n")
+        d = identify_device(t, self.registry)
+        self.assertEqual(d.profile.family, "E363xA")
+        self.assertEqual(d.profile.low_current, 7)
+        self.assertEqual(d.profile.memory_locations, 3)
+        self.assertTrue(created[0].closed)
+
+    def test_unknown_model(self):
+        t, created = build(b"Keysight Technologies,N5767A,MY001,1.0\n")
+        with self.assertRaises(UnsupportedDevice):
+            identify_device(t, self.registry)
+        self.assertEqual(created[0].writes, [b"SYST:REM\n", b"*IDN?\n"])
+        self.assertTrue(created[0].closed)
+
+    def test_unknown_manufacturer(self):
+        t, created = build(b"Other vendor,E3645A,SN,1.0\n")
+        with self.assertRaises(UnsupportedDevice):
+            identify_device(t, self.registry)
+        self.assertTrue(created[0].closed)
+
+    def test_bad_identity(self):
+        t, created = build(b"malformed,reply\n")
+        with self.assertRaises(ValueError):
+            identify_device(t, self.registry)
+        self.assertTrue(created[0].closed)
+
+    def test_no_response_and_partial_response(self):
+        for reply in (b"", b"Keysight,E3645A,SN,1.0"):
+            with self.subTest(reply=reply):
+                t, created = build(reply)
+                with self.assertRaises(TransportTimeout):
+                    identify_device(t, self.registry)
+                self.assertFalse(t.is_connected)
+                self.assertTrue(created[0].closed)
+
+    def test_encoding_error(self):
+        t, created = build(b"\xff\n")
+        with self.assertRaises(TransportError):
+            identify_device(t, self.registry)
+        self.assertTrue(created[0].closed)
+
+    def test_open_failure(self):
+        t, created = build(open_failure=True)
+        with self.assertRaises(TransportError):
+            identify_device(t, self.registry)
+        self.assertTrue(created[0].closed)
+
+    def test_failed_write_and_short_write(self):
+        for option in ("write_failure", "short_write"):
+            with self.subTest(option=option):
+                t, created = build(**{option: True})
+                with self.assertRaises(TransportError):
+                    identify_device(t, self.registry)
+                self.assertTrue(created[0].closed)
+
+    def test_empty_response(self):
+        t, created = build(b"\r\n")
+        with self.assertRaises(TransportError):
+            identify_device(t, self.registry)
+        self.assertTrue(created[0].closed)
+
+    def test_model_is_not_substring_match(self):
+        with self.assertRaises(UnsupportedDevice):
+            self.registry.resolve(DeviceIdentity.parse("Keysight,E3645AX,SN,1.0"))
+
+    def test_settings_validation(self):
+        for kwargs in ({"timeout": 0}, {"timeout": float("nan")}, {"bytesize":7},
+                       {"stopbits":1}, {"baudrate":1234}):
+            with self.subTest(kwargs=kwargs), self.assertRaises(ValueError):
+                SerialSettings("COM1", **kwargs)
+
+    def test_invalid_query_does_not_send(self):
+        t, created = build()
+        t.connect()
+        try:
+            for command in ("OUTP ON\n*IDN?", "VOLT 12", ""):
+                with self.subTest(command=command), self.assertRaises(ValueError):
+                    t.query(command)
+            self.assertEqual(created[0].writes, [])
+        finally:
+            t.close()
+
+
+if __name__ == "__main__":
+    unittest.main()
