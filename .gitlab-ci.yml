@@ -39,6 +39,7 @@ build_windows:
       # Use a consistent virtual monitor for offscreen Qt tests.
       $env:QT_QPA_PLATFORM = 'offscreen:configfile=ci/offscreen-screen.json'
       $env:QT_FORCE_STDERR_LOGGING = '1'
+      $env:QT_QPA_FONTDIR = Join-Path $PWD 'ci\fonts'
       & $py -X faulthandler -u -m unittest discover -s tests -v
       if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
