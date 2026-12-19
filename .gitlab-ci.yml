@@ -37,9 +37,9 @@ build_windows:
       if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       # Use a consistent virtual monitor for offscreen Qt tests.
-      $screen = Join-Path $PWD 'ci\offscreen-screen.json'
-      $env:QT_QPA_PLATFORM = "offscreen:configfile=$screen"
-      & $py -m unittest discover -s tests -v
+      $env:QT_QPA_PLATFORM = 'offscreen:configfile=ci/offscreen-screen.json'
+      $env:QT_FORCE_STDERR_LOGGING = '1'
+      & $py -X faulthandler -u -m unittest discover -s tests -v
       if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       & $py build.py
