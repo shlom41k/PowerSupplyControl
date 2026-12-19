@@ -1,24 +1,29 @@
 """Device-local recording controls and synchronized PC-time measurement graphs."""
+from bisect import bisect_left, bisect_right
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
-from math import ceil
+from threading import Event
+from math import ceil, floor, isfinite
 from pathlib import Path
 
 import numpy as np
 import pyqtgraph as pg
-from PySide6.QtCore import QDateTime, QPoint, QSize, Qt, QTimer
+from PySide6.QtCore import QDateTime, QPoint, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import QColor, QPainter, QPixmap
 from PySide6.QtWidgets import (
-    QCheckBox, QComboBox, QDateTimeEdit, QDialog, QFileDialog, QHBoxLayout,
-    QLabel, QPushButton, QSizePolicy, QVBoxLayout, QWidget,
+    QBoxLayout, QButtonGroup, QCheckBox, QComboBox, QDateTimeEdit, QDialog, QFileDialog, QHBoxLayout,
+    QLabel, QLayout, QLineEdit, QPushButton, QRadioButton, QSlider, QSizePolicy, QVBoxLayout, QWidget, QToolButton,
 )
 
-from ..recording import COLUMNS, export_csv
-from .theme import BLUE, GREEN, MUTED
+from ..recording import BLOCK_ROWS, COLUMNS, export_csv
+from ..csv_recording import load_csv, ImportCancelled
+from .theme import BLUE, GREEN, POWER, MUTED, OFF_RED, themed, set_property
+from .widgets import compact_button, action_icon
 
 CHANNELS = (
     ("voltage", "Voltage", "V", BLUE, 1),
     ("current", "Current", "A", GREEN, 2),
-    ("power", "Power", "W", "#e9bc78", 3),
+    ("power", "Power", "W", POWER, 3),
 )
 INTERVALS = (
     ("10 s", 10), ("30 s", 30), ("1 min", 60), ("5 min", 300),
@@ -26,6 +31,19 @@ INTERVALS = (
     ("6 hours", 21600), ("12 hours", 43200), ("24 hours", 86400),
 )
 POINT_BUDGET = 4500
+Y_SLIDER_STEPS = 10000
+Y_LIMIT = 1e13
+Y_MIN_SPAN = 1e-12
+
+
+class _YLimitEdit(QLineEdit):
+    """Apply the Y range without propagating Return to a dialog default button."""
+    def keyPressEvent(self, event):
+        if event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
+            self.returnPressed.emit()
+            event.accept()
+            return
+        super().keyPressEvent(event)
 
 
 class CompactPlotWidget(pg.PlotWidget):
@@ -93,6 +111,44 @@ def envelope_indices(rows, column, budget=POINT_BUDGET):
     return np.unique(np.concatenate(parts))
 
 
+
+def preview_rows(view, lo, hi, cache):
+    """Bounded main-window representation; retain exact count and real extrema.
+    
+    Only the selected time window is inspected. Full sealed chunks reuse their
+    per-channel envelope; the mutable tail and partial boundary chunks do not.
+    """
+    blocks = [b for b in view.blocks if b.last >= lo and b.first <= hi]
+    total = sum(b.count for b in blocks)
+    budget = max(8, min(POINT_BUDGET, 2*POINT_BUDGET//max(1, len(blocks))))
+    pieces, count = [], 0
+    for block in blocks:
+        rows = np.frombuffer(block.data, dtype=np.float64).reshape(-1, COLUMNS)
+        whole = lo <= block.first and block.last <= hi
+        if not whole:
+            rows = filtered_rows(rows, lo, hi)
+        count += len(rows)
+        if total > POINT_BUDGET and len(rows) > budget:
+            key = (block, budget)
+            chosen = cache.get(key) if whole and block.count == BLOCK_ROWS else None
+            if chosen is None:
+                indices = np.unique(np.concatenate([envelope_indices(rows, col, budget)
+                                                    for col in (1, 2, 3)]))
+                chosen = rows[indices]
+                if whole and block.count == BLOCK_ROWS:
+                    cache[key] = chosen
+            rows = chosen
+        if len(rows):
+            pieces.append(rows)
+    # Drop old blocks (e.g. CLEAR or changed range) and old envelope budgets.
+    # Cached candidates are compact; never retain obsolete raw history.
+    valid = set(blocks)
+    for key in tuple(cache):
+        if key[0] not in valid or key[1] != budget:
+            del cache[key]
+    result = np.concatenate(pieces) if pieces else np.empty((0, COLUMNS))
+    return result, count
+
 def connectivity(rows):
     """Curve mask: do not join unrelated segments or backwards/equal timestamps."""
     result = np.zeros(len(rows), dtype=bool)
@@ -101,12 +157,152 @@ def connectivity(rows):
     return result
 
 
+
+class OverlayViewBox(pg.ViewBox):
+    """Passive overlay. Only the primary ViewBox handles mouse navigation."""
+    def __init__(self):
+        super().__init__(enableMenu=False)
+        self.disableAutoRange()
+        self.setMouseEnabled(x=False, y=False)
+        self.setAcceptedMouseButtons(Qt.MouseButton.NoButton)
+
+    def mouseDragEvent(self, event, axis=None):
+        event.ignore()
+
+    def mouseClickEvent(self, event):
+        event.ignore()
+
+    def wheelEvent(self, event, axis=None):
+        event.ignore()
+
+
+def _crosshair(view, color):
+    horizontal = pg.InfiniteLine(angle=0, movable=False,
+                                 pen=pg.mkPen(themed(color), width=1.1, style=Qt.PenStyle.DashLine))
+    marker = pg.ScatterPlotItem(size=9, pen=pg.mkPen(themed(color), width=2),
+                                brush=pg.mkBrush(themed("#19212b")))
+    for item in (horizontal, marker):
+        view.addItem(item, ignoreBounds=True)
+        item.setZValue(25)
+        item.hide()
+    return horizontal, marker
+
+
+def _style_crosshair(pair, color):
+    horizontal, marker = pair
+    horizontal.setPen(pg.mkPen(themed(color), width=1.1, style=Qt.PenStyle.DashLine))
+    marker.setPen(pg.mkPen(themed(color), width=2))
+    marker.setBrush(pg.mkBrush(themed("#19212b")))
+
+
+class CombinedPlot(CompactPlotWidget):
+    """Physical units on three independent Y axes, shared PC-time X axis."""
+    def __init__(self):
+        super().__init__(axisItems={"bottom": PcTimeAxis(orientation="bottom")},
+                         background=themed("#19212b"))
+        item = self.getPlotItem()
+        item.setMenuEnabled(False)
+        item.hideButtons()
+        item.showGrid(x=True, y=False, alpha=.20)
+        item.getAxis("bottom").setHeight(24)
+        primary = item.vb
+        primary.disableAutoRange()
+        primary.setLimits(xMin=-2208988800.0, xMax=4102444800.0, minXRange=.01)
+        primary.setMouseEnabled(x=True, y=False)
+        current, power = OverlayViewBox(), OverlayViewBox()
+        item.scene().addItem(current)
+        item.scene().addItem(power)
+        item.showAxis("right")
+        power_axis = pg.AxisItem(orientation="right")
+        item.layout.addItem(power_axis, 2, 3)
+        self.views = {"voltage": primary, "current": current, "power": power}
+        self.axes = {"voltage": item.getAxis("left"), "current": item.getAxis("right"),
+                     "power": power_axis}
+        self.curves, self.dots, self.crosshairs = {}, {}, {}
+        for key, title, unit, color, _ in CHANNELS:
+            axis = self.axes[key]
+            axis.unlinkFromView()
+            axis.linkToView(self.views[key])
+            axis.enableAutoSIPrefix(False)
+            axis.setWidth(74)
+            axis.setLabel(title, units=unit, color=themed(color), **{"font-size": "10pt"})
+            curve = pg.PlotDataItem(pen=pg.mkPen(themed(color), width=1.7), connect="finite")
+            curve.setDownsampling(ds=1, auto=False)
+            dots = pg.ScatterPlotItem(pen=None, brush=pg.mkBrush(themed(color)), size=4)
+            self.views[key].addItem(curve)
+            self.views[key].addItem(dots, ignoreBounds=True)
+            self.curves[key], self.dots[key] = curve, dots
+            self.crosshairs[key] = _crosshair(self.views[key], color)
+        self.cursor = pg.InfiniteLine(angle=90, movable=True,
+                                     pen=pg.mkPen(themed("#e8c67c"), width=1.4, style=Qt.PenStyle.DashLine))
+        primary.addItem(self.cursor, ignoreBounds=True)
+        self.cursor.setZValue(20)
+        self.cursor.hide()
+        primary.sigResized.connect(self._align_overlays)
+        primary.sigXRangeChanged.connect(self._align_overlays)
+        self.apply_theme()
+        self._align_overlays()
+
+    def _align_overlays(self, *_):
+        primary = self.views["voltage"]
+        span = primary.viewRange()[0]
+        for key in ("current", "power"):
+            view = self.views[key]
+            view.setGeometry(primary.sceneBoundingRect())
+            view.setXRange(*span, padding=0)
+
+    def set_x(self, span):
+        self.views["voltage"].setXRange(*span, padding=0)
+        self._align_overlays()
+
+    def set_y(self, key, span):
+        self.views[key].setYRange(*span, padding=0)
+
+    def set_channel_visible(self, key, shown):
+        self.curves[key].setVisible(shown)
+        self.dots[key].setVisible(shown)
+        self.axes[key].setVisible(shown)
+
+    def apply_theme(self):
+        self.setBackground(themed("#19212b"))
+        bottom = self.getPlotItem().getAxis("bottom")
+        bottom.setTextPen(pg.mkPen(themed(MUTED)))
+        bottom.setPen(pg.mkPen(themed("#455568")))
+        for key, title, unit, color, _ in CHANNELS:
+            ink = themed(color)
+            axis = self.axes[key]
+            axis.setTextPen(pg.mkPen(ink))
+            axis.setPen(pg.mkPen(ink))
+            axis.setLabel(title, units=unit, color=ink, **{"font-size": "10pt"})
+            self.curves[key].setPen(pg.mkPen(ink, width=1.7))
+            self.dots[key].setBrush(pg.mkBrush(ink))
+            _style_crosshair(self.crosshairs[key], color)
+        self.cursor.setPen(pg.mkPen(themed("#e8c67c"), width=1.4, style=Qt.PenStyle.DashLine))
+        self.cursor.setHoverPen(pg.mkPen(themed("#ffe1a2"), width=2))
+
+    def dispose(self):
+        primary = self.views["voltage"]
+        primary.sigResized.disconnect(self._align_overlays)
+        primary.sigXRangeChanged.disconnect(self._align_overlays)
+        item = self.getPlotItem()
+        scene = item.scene()
+        for key in ("current", "power"):
+            self.axes[key].unlinkFromView()
+            if key == "power":
+                item.layout.removeItem(self.axes[key])
+                self.axes[key].close()
+            view = self.views[key]
+            view.close()
+            scene.removeItem(view)
+        self.close()
+
+
 def _button(text, callback, name=None):
     b = QPushButton(text)
     if name:
         b.setObjectName(name)
     b.clicked.connect(callback)
-    return b
+    return compact_button(b)
 
 
 def _muted(text):
@@ -118,16 +314,28 @@ def _muted(text):
 
 class GraphPanel(QWidget):
     """Reusable plot panel. Never owns a transport or reads SCPI."""
+    collapseChanged = Signal(bool)
+
     def __init__(self, parent=None, *, archive=False, notify=None):
         super().__init__(parent)
         self.archive = archive
+        self.collapsed = False
         self.notify = notify or (lambda *args: None)
         self.session = None
+        self.file_recording = None
+        self.combined_mode = False
         self.model = ""
         self.port = ""
         self.revision = None
         self.rows = np.empty((0, COLUMNS))
         self.filtered = self.rows
+        self._recording_view = None
+        self._archive_snapshot = None
+        self._preview_cache = {}
+        self._count = self._filtered_count = 0
+        self.events = ()
+        self._event_items = []
+        self._event_signature = None
         self.running = False
         self._range_guard = False
         self._cursor_guard = False
@@ -142,37 +350,88 @@ class GraphPanel(QWidget):
 
         root = QVBoxLayout(self)
         root.setContentsMargins(0, 0, 0, 0)
+        root.setSizeConstraint(QLayout.SizeConstraint.SetNoConstraint)
         root.setSpacing(6)
 
         commands = QHBoxLayout()
         commands.setSpacing(6)
+        if not archive:
+            self.graph_toggle = QToolButton()
+            self.graph_toggle.setObjectName("graphToggle")
+            self.graph_toggle.setText("Graphs")
+            self.graph_toggle.setArrowType(Qt.ArrowType.DownArrow)
+            self.graph_toggle.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
+            self.graph_toggle.clicked.connect(lambda: self.set_collapsed(not self.collapsed))
+            commands.addWidget(self.graph_toggle)
+            commands.addSpacing(5)
         self.run_button = _button("RUN", self.start, "primary")
         self.stop_button = _button("STOP", self.stop)
         self.clear_button = _button("CLEAR", self.clear)
-        self.clear_button.setToolTip("Delete all captured points for this recording; RUN continues if active.")
         if not archive:
             commands.addWidget(self.run_button)
             commands.addWidget(self.stop_button)
         commands.addWidget(self.clear_button)
-        commands.addSpacing(5)
         self.capture_status = _muted("STOPPED · 0 points")
-        commands.addWidget(self.capture_status)
-        commands.addStretch(1)
+        self.capture_status.setObjectName("captureStatus")
+
+        exports = QHBoxLayout()
+        exports.setSpacing(5)
         self.save_png_button = _button("Save PNG", self.choose_png)
         self.save_csv_button = _button("Save CSV", self.choose_csv)
-        self.save_csv_button.setToolTip("Export ALL recorded samples, irrespective of channel visibility, filter and zoom.")
-        self.save_png_button.setToolTip("Export the visible plots, with their displayed scales and cursor.")
-        commands.addWidget(self.save_png_button)
-        commands.addWidget(self.save_csv_button)
-        root.addLayout(commands)
+        if archive:
+            # Preserve the offline viewer's existing compact toolbar/order.
+            commands.addSpacing(5)
+            commands.addWidget(self.capture_status)
+            commands.addStretch(1)
+            exports.addStretch()
+            exports.addWidget(self.save_png_button)
+            exports.addWidget(self.save_csv_button)
+        else:
+            # Main window: Graphs [RUN][STOP][CLEAR][Save CSV][Save PNG] ... status.
+            # Fix the buttons to their natural size (Qt's smaller default
+            # minimum can truncate text/icons). Compact horizontal padding
+            # and a slightly smaller status fit the ordinary ~720 px panel.
+            commands.setSpacing(3)
+            self.graph_toggle.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
+            for control in (self.run_button, self.stop_button, self.clear_button,
+                            self.save_csv_button, self.save_png_button):
+                control.setStyleSheet("QPushButton { padding-left: 3px; padding-right: 3px; }")
+                control.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
+            self.capture_status.setStyleSheet("font-size: 11px;")
+            # Keep each natural-width group together; wrap status or exports on
+            # truly narrow panels rather than forcing a wider scroll area.
+            self._export_widget = QWidget()
+            exports.setContentsMargins(0, 0, 0, 0)
+            exports.addWidget(self.save_csv_button)
+            exports.addWidget(self.save_png_button)
+            self._export_widget.setLayout(exports)
+            self._header_actions = QBoxLayout(QBoxLayout.Direction.TopToBottom)
+            self._header_actions.setSpacing(5)
+            self._header_actions.addLayout(commands)
+            self._header_actions.addWidget(self._export_widget)
+            self._header_actions.addStretch()
+            self._header_status = QHBoxLayout()
+            self._header_status.setSpacing(0)
+            self._header_status.addStretch()
+            self._header_status.addWidget(self.capture_status)
+            self._command_header = QBoxLayout(QBoxLayout.Direction.TopToBottom)
+            self._command_header.setSpacing(6)
+            self._command_header.addLayout(self._header_actions, 1)
+            self._command_header.addLayout(self._header_status)
+            root.addLayout(self._command_header)
 
+        self._expandable = QWidget()
+        self.content_layout = QVBoxLayout(self._expandable)
+        self.content_layout.setContentsMargins(0, 0, 0, 0)
+        self.content_layout.setSpacing(6)
+        root.addWidget(self._expandable, 1)
         options = QHBoxLayout()
         options.setSpacing(6)
         self.visibility = {}
         for key, title, _, color, _ in CHANNELS:
             check = QCheckBox(title)
             check.setStyleSheet(f"QCheckBox {{ color: {color}; }}")
-            check.setChecked(True)
+            check.setChecked(archive or key == "power")
             check.toggled.connect(lambda checked, name=key: self._visibility_changed(name, checked))
             self.visibility[key] = check
             options.addWidget(check)
@@ -180,21 +439,49 @@ class GraphPanel(QWidget):
         self.cursor_check = QCheckBox("Cursor")
         self.cursor_check.toggled.connect(self._toggle_cursor)
         options.addWidget(self.cursor_check)
+        self.events_check = QCheckBox("Events")
+        self.events_check.setChecked(True)
+        self.events_check.toggled.connect(lambda *_: self._draw_events())
+        options.addWidget(self.events_check)
         options.addStretch(1)
+        filters = QHBoxLayout()
+        filters.setSpacing(4)
+        filters.addStretch()
         self.mode = QComboBox()
         for title, key in (("All points", "all"), ("Last interval", "last"), ("Time range", "range")):
             self.mode.addItem(title, key)
+        self.mode.setCurrentIndex(0 if archive else 1)
         self.mode.currentIndexChanged.connect(self._filter_changed)
-        options.addWidget(self.mode)
+        filters.addWidget(self.mode)
         self.interval = QComboBox()
         for title, seconds in INTERVALS:
             self.interval.addItem(title, seconds)
         self.interval.setCurrentIndex(2)
         self.interval.currentIndexChanged.connect(self._filter_changed)
-        options.addWidget(self.interval)
+        filters.addWidget(self.interval)
         self.reset_view_button = _button("Reset view", self.reset_view)
-        options.addWidget(self.reset_view_button)
-        root.addLayout(options)
+        filters.addWidget(self.reset_view_button)
+        # Main window's second row contains only checkboxes and time filters.
+        # Offline retains its original adaptive filter/export grouping.
+        self._commands = commands
+        self._options = options
+        self._filters = filters
+        self._exports = exports
+        self._leading_controls = QBoxLayout(QBoxLayout.Direction.TopToBottom)
+        self._leading_controls.setSpacing(6)
+        if archive:
+            self._leading_controls.addLayout(commands, 1)
+        self._leading_controls.addLayout(options)
+        self._right_controls = QBoxLayout(QBoxLayout.Direction.TopToBottom)
+        self._right_controls.setSpacing(6)
+        self._right_controls.addLayout(filters, 1)
+        if archive:
+            self._right_controls.addLayout(exports)
+        self._toolbar = QBoxLayout(QBoxLayout.Direction.TopToBottom)
+        self._toolbar.setSpacing(8)
+        self._toolbar.addLayout(self._leading_controls, 1)
+        self._toolbar.addLayout(self._right_controls)
+        self.content_layout.addLayout(self._toolbar)
 
         self.custom_range = QWidget()
         range_row = QHBoxLayout(self.custom_range)
@@ -212,9 +499,70 @@ class GraphPanel(QWidget):
         range_row.addWidget(self.time_to, 1)
         self.apply_range = _button("Apply", self._apply_time_range)
         range_row.addWidget(self.apply_range)
-        root.addWidget(self.custom_range)
+        self.content_layout.addWidget(self.custom_range)
         self.custom_range.hide()
         self._custom_bounds = None
+
+        self.combined_plot = None
+        if archive:
+            self.scale_controls = QWidget()
+            scales = QVBoxLayout(self.scale_controls)
+            scales.setContentsMargins(0, 0, 0, 0)
+            scales.setSpacing(5)
+            selection = QHBoxLayout()
+            selection.setSpacing(7)
+            self.apply_y = _button("Set Y", self._apply_y)
+            self.auto_y = _button("Auto Y", self._auto_y)
+            selection.addWidget(self.apply_y)
+            selection.addWidget(self.auto_y)
+            selection.addStretch()
+            selection.addWidget(_muted("Y scale"))
+            self.scale_group = QButtonGroup(self.scale_controls)
+            self.scale_group.setExclusive(True)
+            self.scale_buttons = {}
+            for key, title, unit, _, _ in CHANNELS:
+                radio = QRadioButton(f"{title} ({unit})")
+                self.scale_group.addButton(radio)
+                self.scale_buttons[key] = radio
+                selection.addWidget(radio)
+            self.scale_buttons["voltage"].setChecked(True)
+            scales.addLayout(selection)
+
+            bounds = QHBoxLayout()
+            bounds.setSpacing(6)
+            self.y_min = _YLimitEdit()
+            self.y_max = _YLimitEdit()
+            self.y_min_slider = QSlider(Qt.Orientation.Horizontal)
+            self.y_max_slider = QSlider(Qt.Orientation.Horizontal)
+            self._slider_domain = None
+            self._slider_grid = None
+            for label, edit, slider in (
+                ("Min", self.y_min, self.y_min_slider),
+                ("Max", self.y_max, self.y_max_slider),
+            ):
+                edit.setFixedWidth(114)
+                edit.setStyleSheet("font-size: 13px;")
+                edit.setAccessibleName(f"Y axis {label}")
+                edit.returnPressed.connect(self._apply_y)
+                slider.setRange(0, Y_SLIDER_STEPS)
+                slider.setTracking(True)
+                slider.setSingleStep(1)
+                slider.setPageStep(100)
+                slider.setMinimumWidth(65)
+                slider.setFixedHeight(24)
+                slider.setAccessibleName(f"Y axis {label} slider")
+                bounds.addWidget(_muted(label))
+                bounds.addWidget(edit)
+                bounds.addWidget(slider, 1)
+                if label == "Min":
+                    bounds.addSpacing(8)
+            scales.addLayout(bounds)
+            self.y_min_slider.valueChanged.connect(lambda value: self._slider_changed("min", value))
+            self.y_max_slider.valueChanged.connect(lambda value: self._slider_changed("max", value))
+            for radio in self.scale_buttons.values():
+                radio.toggled.connect(lambda checked: self._show_y_range() if checked else None)
+            self.content_layout.addWidget(self.scale_controls)
+            self.scale_controls.hide()
 
         self.plot_area = QWidget()
         self.plot_area.setObjectName("graphCanvas")
@@ -226,6 +574,7 @@ class GraphPanel(QWidget):
         self.curves = {}
         self.dots = {}
         self.cursors = {}
+        self.crosshairs = {}
         for key, title, unit, color, _ in CHANNELS:
             axis = PcTimeAxis(orientation="bottom")
             plot = CompactPlotWidget(axisItems={"bottom": axis}, background="#19212b")
@@ -246,6 +595,7 @@ class GraphPanel(QWidget):
             item.vb.setMouseEnabled(x=False, y=False)
             item.vb.setLimits(xMin=-2208988800.0, xMax=4102444800.0, minXRange=.01)
             curve = item.plot(pen=pg.mkPen(color, width=1.5), connect="finite")
+            curve.setDownsampling(ds=1, auto=False)
             dots = pg.ScatterPlotItem(pen=None, brush=pg.mkBrush(color), size=4)
             item.addItem(dots, ignoreBounds=True)
             line = pg.InfiniteLine(angle=90, movable=True,
@@ -257,53 +607,426 @@ class GraphPanel(QWidget):
             item.vb.sigXRangeChanged.connect(lambda vb, span, k=key: self._x_changed(k, span))
             plot.scene().sigMouseClicked.connect(lambda event, k=key: self._plot_clicked(k, event))
             self.plots[key], self.curves[key], self.dots[key], self.cursors[key] = plot, curve, dots, line
+            if archive:
+                self.crosshairs[key] = _crosshair(item.vb, color)
             graphs.addWidget(plot, 1)
+            plot.setVisible(self.visibility[key].isChecked())
+        if archive:
+            self.combined_plot = CombinedPlot()
+            self.combined_plot.setMinimumHeight(118)
+            self.combined_plot.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
+            self.combined_plot.views["voltage"].sigXRangeChanged.connect(
+                lambda vb, span: self._x_changed("combined", span))
+            self.combined_plot.cursor.sigPositionChanged.connect(
+                lambda line: self._line_moved("combined", line.value()))
+            self.combined_plot.scene().sigMouseClicked.connect(
+                lambda event: self._plot_clicked("combined", event))
+            graphs.addWidget(self.combined_plot, 1)
+            self.combined_plot.hide()
         self.cursor_info = _muted("")
         self.cursor_info.setWordWrap(True)
         graphs.addWidget(self.cursor_info)
         self.cursor_info.hide()
-        root.addWidget(self.plot_area, 1)
-        self.interval.setVisible(False)
+        self.content_layout.addWidget(self.plot_area, 1)
+        self.interval.setVisible(not archive)
+        self.apply_theme()
         self._controls()
         self.reset_view()
 
-    def bind(self, session, *, model="", port=""):
-        if session is self.session:
-            self.refresh()
+    def apply_theme(self):
+        for button, icon_name in ((self.run_button, "run"), (self.stop_button, "stop"),
+                                  (self.clear_button, "clear")):
+            button.setIconSize(QSize(14, 14))
+            button.setIcon(action_icon(icon_name))
+        bg = themed("#19212b")
+        self.plot_area.setStyleSheet(f"#graphCanvas {{ background: {bg}; }}")
+        for key, title, unit, ink, _ in CHANNELS:
+            ink = themed(ink)
+            self.visibility[key].setStyleSheet(f"QCheckBox {{ color: {ink}; }}")
+            plot = self.plots[key]
+            plot.setBackground(bg)
+            item = plot.getPlotItem()
+            for edge in ("left", "bottom"):
+                item.getAxis(edge).setTextPen(pg.mkPen(themed(MUTED)))
+                item.getAxis(edge).setPen(pg.mkPen(themed("#455568")))
+            item.setLabel("left", title, units=unit, color=ink, **{"font-size": "10pt"})
+            self.curves[key].setPen(pg.mkPen(ink, width=1.5))
+            self.dots[key].setBrush(pg.mkBrush(ink))
+            self.cursors[key].setPen(pg.mkPen(themed("#e8c67c"), width=1.4, style=Qt.PenStyle.DashLine))
+            self.cursors[key].setHoverPen(pg.mkPen(themed("#ffe1a2"), width=2))
+            if key in self.crosshairs:
+                _style_crosshair(self.crosshairs[key], ink)
+
+        if self.combined_plot is not None:
+            self.combined_plot.apply_theme()
+            for key, _, _, color, _ in CHANNELS:
+                self.scale_buttons[key].setStyleSheet(f"QRadioButton {{ color: {themed(color)}; }}")
+            self._style_y_sliders()
+        self._event_signature = None
+        self._draw_events()
+
+    def set_layout_mode(self, combined):
+        if self.combined_plot is None or self.combined_mode == bool(combined):
             return
+        self.combined_mode = bool(combined)
+        # Only the active offline layout needs full-resolution graphics buffers.
+        # Keep the original recording, Y ranges and cursor; drop hidden curves.
+        inactive_curves = self.curves if combined else self.combined_plot.curves
+        inactive_dots = self.dots if combined else self.combined_plot.dots
+        for key in inactive_curves:
+            inactive_curves[key].setData([], [])
+            inactive_dots[key].setData(x=[], y=[])
+        for key, plot in self.plots.items():
+            if combined:
+                self.combined_plot.set_y(key, plot.getViewBox().viewRange()[1])
+            else:
+                plot.getViewBox().setYRange(*self.combined_plot.views[key].viewRange()[1], padding=0)
+            shown = self.visibility[key].isChecked()
+            plot.setVisible(shown and not combined)
+            self.combined_plot.set_channel_visible(key, shown)
+        self.combined_plot.setVisible(combined)
+        self.scale_controls.setVisible(combined)
+        self._synchronize_x(self._view)
+        self._show_y_range()
+        self._draw_visible()
+        self._controls()
+
+    @staticmethod
+    def _y_range(rows, column):
+        values = rows[:, column]
+        if not len(values):
+            return (0.0, 1.0)
+        lo, hi = float(values.min()), float(values.max())
+        pad = max(abs(hi-lo)*.08, 0.005 if column == 2 else 0.02)
+        if hi-lo < 1e-9:
+            pad = max(pad, abs(hi)*.02)
+        return (lo-pad, hi+pad)
+
+    def _scale_key(self):
+        return next(key for key, button in self.scale_buttons.items() if button.isChecked())
+
+    def _style_y_sliders(self):
+        color = next(c for k, _, _, c, _ in CHANNELS if k == self._scale_key())
+        style = (
+            f"QSlider::groove:horizontal {{ height: 4px; background: {themed('#344151')}; border-radius: 2px; }}"
+            f"QSlider::handle:horizontal {{ width: 14px; margin: -5px 0; background: {themed(color)}; border-radius: 7px; }}"
+            f"QSlider::handle:horizontal:focus {{ border: 1px solid {themed('#eef2f6')}; }}"
+            f"QSlider::handle:horizontal:disabled {{ background: {themed('#718194')}; }}"
+        )
+        for slider in (self.y_min_slider, self.y_max_slider):
+            slider.setStyleSheet(style)
+
+    @staticmethod
+    def _format_y_limit(value):
+        # Keep auto-fit values compact enough for the Min/Max fields.
+        return f"{value:.1f}" if value == round(value, 1) else f"{value:.8g}"
+
+    def _show_y_range(self, *, recenter=True, moved_edge=None):
+        if self.combined_plot is None:
+            return
+        lo, hi = self.combined_plot.views[self._scale_key()].viewRange()[1]
+        for edge, edit, endpoint in (("min", self.y_min, lo), ("max", self.y_max, hi)):
+            if edge != moved_edge:
+                try:
+                    # Keep the full manually entered precision if it matches
+                    # the actual axis limit (including the untouched bound).
+                    if float(edit.text()) == endpoint:
+                        continue
+                except ValueError:
+                    pass
+            edit.setText(self._format_y_limit(endpoint))
+            edit.setCursorPosition(0)
+        if recenter:
+            # Quantize the slider grid to decimal tenths, not just its label.
+            # For narrow views allow a few tenths on either side so that
+            # useful slider steps exist even when the manual span is < 0.1.
+            # Freeze the mapping during a drag; Set/Auto/Reset rebuild it.
+            span = hi-lo
+            if isfinite(span) and -Y_LIMIT <= lo < hi <= Y_LIMIT:
+                pad = max(span, 0.2)
+                limit = int(Y_LIMIT*10)
+                lower = max(-limit, floor((lo-pad)*10))
+                upper = min(limit, ceil((hi+pad)*10))
+                # Bound the number of slider positions for very wide ranges;
+                # even then each position is a multiple of one tenth.
+                step = max(1, (upper-lower+Y_SLIDER_STEPS-1)//Y_SLIDER_STEPS)
+                self._slider_grid = tuple(tick/10 for tick in range(lower, upper, step)) + (upper/10,)
+                self._slider_domain = (self._slider_grid[0], self._slider_grid[-1])
+            else:
+                self._slider_domain = self._slider_grid = None
+            self._style_y_sliders()
+        self._sync_y_sliders(lo, hi)
+
+    def _sync_y_sliders(self, lo, hi):
+        grid = self._slider_grid
+        for slider in (self.y_min_slider, self.y_max_slider):
+            slider.setEnabled(grid is not None)
+        if grid is None:
+            return
+        for slider, endpoint in ((self.y_min_slider, lo), (self.y_max_slider, hi)):
+            pos = min(len(grid)-1, bisect_left(grid, endpoint))
+            if pos > 0 and endpoint-grid[pos-1] < grid[pos]-endpoint:
+                pos -= 1
+            blocked = slider.blockSignals(True)
+            slider.setRange(0, len(grid)-1)
+            slider.setPageStep(max(1, (len(grid)-1)//100))
+            slider.setValue(pos)
+            slider.blockSignals(blocked)
+
+    def _slider_changed(self, edge, value):
+        grid = self._slider_grid
+        if not self.combined_mode or grid is None:
+            return
+        key = self._scale_key()
+        lo, hi = self.combined_plot.views[key].viewRange()[1]
+        # Clamp against the actual other endpoint. It may be a precise
+        # manual value between ticks; never round or move it as a side effect.
+        if edge == "min":
+            pos = min(value, bisect_left(grid, hi)-1)
+            if pos >= 0 and hi-grid[pos] < Y_MIN_SPAN:
+                pos -= 1
+            if pos >= 0 and hi-grid[pos] >= Y_MIN_SPAN:
+                self._set_y(key, (grid[pos], hi))
+        else:
+            pos = max(value, bisect_right(grid, lo))
+            if pos < len(grid) and grid[pos]-lo < Y_MIN_SPAN:
+                pos += 1
+            if pos < len(grid) and grid[pos]-lo >= Y_MIN_SPAN:
+                self._set_y(key, (lo, grid[pos]))
+        self._show_y_range(recenter=False, moved_edge=edge)
+
+    def _set_y(self, key, span):
+        self.plots[key].getViewBox().setYRange(*span, padding=0)
+        if self.combined_plot is not None:
+            self.combined_plot.set_y(key, span)
+
+    def _apply_y(self):
+        try:
+            lo, hi = float(self.y_min.text()), float(self.y_max.text())
+            if not (isfinite(lo) and isfinite(hi) and -Y_LIMIT <= lo < hi <= Y_LIMIT
+                    and hi-lo >= Y_MIN_SPAN):
+                raise ValueError("Y scale: enter finite Min < Max (span at least 1e-12).")
+            self._set_y(self._scale_key(), (lo, hi))
+            self._show_y_range()
+        except ValueError as exc:
+            self.notify(str(exc), True)
+
+    def _auto_y(self):
+        key = self._scale_key()
+        column = next(c for k, _, _, _, c in CHANNELS if k == key)
+        rows = filtered_rows(self.filtered, *self._view)
+        self._set_y(key, self._y_range(rows, column))
+        self._show_y_range()
+
+    def set_collapsed(self, collapsed):
+        if self.archive or self.collapsed == collapsed:
+            return
+        if collapsed:
+            self._running_before_collapse = self.running
+            # Do not hold old sealed blocks or large preview arrays while hidden.
+            if self._count > POINT_BUDGET:
+                self._recording_view = None
+                self._preview_cache.clear()
+                self.rows = self.filtered = np.empty((0, COLUMNS))
+                self.revision = None
+        else:
+            self.running = self._running_before_collapse
+        self.collapsed = collapsed
         self._timer.stop()
+        self.graph_toggle.setArrowType(Qt.ArrowType.RightArrow if collapsed else Qt.ArrowType.DownArrow)
+        self._expandable.setVisible(not collapsed)
+        self._export_widget.setVisible(not collapsed)
+        self.setSizePolicy(QSizePolicy.Policy.Expanding,
+                           QSizePolicy.Policy.Fixed if collapsed else QSizePolicy.Policy.Expanding)
+        if not collapsed:
+            # A hidden view never takes snapshots. Fetch every sample accumulated
+            # while hidden, including a STOP/CLEAR that occurred in the meantime.
+            self.refresh(force=self.session is not None and self.session.recording.status()[2] != self.revision)
+            if self._view is None:
+                self.reset_view()
+            self._draw_visible()
+        self._controls()
+        self.updateGeometry()
+        self.collapseChanged.emit(collapsed)
+
+    def minimumSizeHint(self):
+        # The minimum must describe the wrapped layout, not the currently
+        # expanded row; otherwise a QScrollArea cannot shrink the panel enough
+        # to trigger reflow and hides its right-hand controls.
+        hint = super().minimumSizeHint()
+        if not hasattr(self, "_toolbar"):
+            return hint
+        if self.collapsed:
+            width = max(self._commands.minimumSize().width(), self._header_status.minimumSize().width())
+            return QSize(width, self._command_header.minimumSize().height())
+        widths = [self._commands.minimumSize().width(),
+                  self._options.minimumSize().width(),
+                  self._filters.minimumSize().width(),
+                  self._exports.minimumSize().width(), 160]
+        if not self.archive:
+            widths.append(self._header_status.minimumSize().width())
+        if hasattr(self, "custom_range") and not self.custom_range.isHidden():
+            widths.append(self.custom_range.minimumSizeHint().width())
+        return QSize(max(widths), hint.height())
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        if hasattr(self, "_toolbar"):
+            self._reflow_controls()
+
+    def _reflow_controls(self):
+        """Join natural-width groups when they actually fit the available space.
+
+        Account for the current mode (the interval selector is conditional) and
+        font/DPI-dependent size hints. When space is tight, stack whole groups
+        rather than stretching, truncating, or hiding individual controls.
+        """
+        width = self.contentsRect().width()
+        horizontal = QBoxLayout.Direction.LeftToRight
+        vertical = QBoxLayout.Direction.TopToBottom
+
+        def arrange(layout, single_row, gap=6):
+            direction = horizontal if single_row else vertical
+            spacing = gap if single_row else 6
+            if layout.direction() != direction:
+                layout.setDirection(direction)
+            if layout.spacing() != spacing:
+                layout.setSpacing(spacing)
+
+        command_width = self._commands.minimumSize().width()
+        option_width = self._options.minimumSize().width()
+        filter_width = self._filters.minimumSize().width()
+        export_width = self._exports.minimumSize().width()
+        if not self.archive:
+            visible_exports = 0 if self.collapsed else 5 + export_width
+            actions_width = command_width + visible_exports
+            actions_fit = actions_width <= width
+            header_fits = actions_fit and actions_width + 6 + self._header_status.minimumSize().width() <= width
+            if not header_fits:
+                arrange(self._command_header, False, 6)
+            arrange(self._header_actions, actions_fit, 5)
+            if header_fits:
+                arrange(self._command_header, True, 6)
+            if self.collapsed:
+                return
+        right_width = filter_width + 16 + export_width if self.archive else filter_width
+        left_width = command_width + 6 + option_width if self.archive else option_width
+        right_fits = right_width <= width
+        left_fits = left_width <= width
+        # Only put both complete groups in the top row when they all fit.
+        together = left_fits and right_fits and left_width + 8 + right_width <= width
+        # Collapse the parent before changing its children on the way down.
+        if not together:
+            arrange(self._toolbar, False, 8)
+        arrange(self._leading_controls, left_fits)
+        arrange(self._right_controls, right_fits, 16)
+        if together:
+            arrange(self._toolbar, True, 8)
+
+    def _reset_binding(self, session, model, port, file_recording=None):
+        self._timer.stop()
+        # Previously hidden channels/layouts may still own graphics buffers.
+        groups = [(self.curves, self.dots)]
+        if self.combined_plot is not None:
+            groups.append((self.combined_plot.curves, self.combined_plot.dots))
+        for curves, dots in groups:
+            for key in curves:
+                curves[key].setData([], [])
+                dots[key].setData(x=[], y=[])
         self.session, self.model, self.port = session, model, port
+        self.file_recording = file_recording
         self.revision = None
         self.rows = np.empty((0, COLUMNS))
         self.filtered = self.rows
+        self._recording_view = None
+        self._archive_snapshot = None
+        self._preview_cache.clear()
+        self._count = self._filtered_count = 0
+        self.events = ()
+        self._event_signature = None
+        self._clear_events()
         self._custom_bounds = None
         self._view = None
         self._cursor_time = None
         self.cursor_check.setChecked(False)
         self.running = False
+        if self.collapsed:
+            self._running_before_collapse = False
+
+    def bind(self, session, *, model="", port=""):
+        if session is self.session and self.file_recording is None:
+            self.refresh()
+            return
+        self._reset_binding(session, model, port)
         if session is None:
             self.reset_view()
             self._controls()
         else:
             self.refresh(force=True)
 
+    def bind_file(self, recording):
+        if not self.archive:
+            raise ValueError("CSV files can only be opened in Offline recordings.")
+        if self.file_recording is recording:
+            return
+        self._reset_binding(None, recording.model, recording.port, recording)
+        self.rows = data_array(recording.snapshot)
+        self._count = len(self.rows)
+        self.events = recording.snapshot.events
+        if self.mode.currentData() == "range":
+            self._init_custom_range()
+        self._filter_rows()
+        self.reset_view()
+        self._controls()
+
     def refresh(self, force=False):
         if self.session is None:
             self._controls()
             return
-        snapshot = self.session.recording.snapshot(since=None if force else self.revision)
-        if snapshot is None:
+        if self.collapsed:
+            self._controls()
             return
+        recording = self.session.recording
+        _, _, revision = recording.status()
+        if revision == self.revision and not force:
+            return
+        # Archive always uses full resolution. Main window shares immutable chunks.
         was_running = self.running
-        previous_length = len(self.rows)
-        self.revision, self.running = snapshot.revision, snapshot.running
-        self.rows = data_array(snapshot)
+        if self.archive:
+            snapshot = recording.snapshot(since=None if force else self.revision)
+            if snapshot is None:
+                return
+            self.revision, self.running = snapshot.revision, snapshot.running
+            self._archive_snapshot = snapshot
+            self.rows = data_array(snapshot)
+            self._count = snapshot.count
+            self.events = snapshot.events
+        else:
+            mode = self.mode.currentData()
+            view = recording.view(since=None if force else self.revision,
+                                  bounds=self._custom_bounds if mode == "range" else None,
+                                  last_seconds=float(self.interval.currentData()) if mode == "last" else None,
+                                  all_if_small=POINT_BUDGET)
+            if view is None:
+                return
+            self._recording_view = view
+            self.revision, self.running = view.revision, view.running
+            self._count = view.count
+            self.events = view.events
+            if mode == "range" and self._custom_bounds is None and view.count:
+                self._init_custom_range()
+            if view.count <= POINT_BUDGET:
+                self.rows, _ = preview_rows(view, -np.inf, np.inf, self._preview_cache)
+            else:
+                self.rows, self._filtered_count = preview_rows(
+                    view, *self._data_bounds(), self._preview_cache)
+        previous_length = len(self.filtered)
         if self.running:
             self.cursor_check.setChecked(False)
-        if self.mode.currentData() == "range" and self._custom_bounds is None and len(self.rows):
+        if self.mode.currentData() == "range" and self._custom_bounds is None and self._count:
             self._init_custom_range()
         self._filter_rows()
-        if force or self.running or was_running or previous_length == 0 or not len(self.rows):
+        if force or self.running or was_running or previous_length == 0 or not self._count:
             self.reset_view()
         else:
             self._draw_visible()
@@ -326,33 +1049,64 @@ class GraphPanel(QWidget):
 
     def clear(self):
         if self.session is not None:
+            if self.archive:
+                running, _, revision = self.session.recording.status()
+                if running or revision != self.revision:
+                    self.notify("Recording changed. Reopen Offline recordings before clearing.", True)
+                    return
             self.session.clear_recording()
             self._cursor_time = None
             self.cursor_check.setChecked(False)
+            if self.collapsed:
+                self._recording_view = None
+                self._preview_cache.clear()
+                self.rows = self.filtered = np.empty((0, COLUMNS))
+                self.events = ()
+                self._clear_events()
             self.refresh(force=True)
 
     def _controls(self):
         has_session = self.session is not None
-        n = len(self.rows)
-        visible_n = len(self.filtered)
+        has_source = has_session or self.file_recording is not None
+        if self.collapsed:
+            self.running, n, _ = self.session.recording.status() if has_session else (False, 0, 0)
+            visible_n = 0
+            event_count = self.session.recording.event_count() if has_session else 0
+        else:
+            event_count = len(self.events)
+            n = self._count
+            visible_n = self._filtered_count
+        set_property(self.capture_status, "recording", "true" if self.running else "false")
         self.capture_status.setText(
-            f"{'RUNNING' if self.running else 'STOPPED'} · {n:,} points"
-            + (f" ({visible_n:,} in filter)" if n and visible_n != n else "")
+            f"{'FILE' if self.file_recording is not None else 'RUNNING' if self.running else 'STOPPED'} · {n:,} points"
+            + (f" ({visible_n:,} in filter)" if not self.collapsed and n and visible_n != n else "")
+            + (f" · {event_count} event" + ("s" if event_count != 1 else "") if event_count else "")
         )
-        self.capture_status.setToolTip("Graph recording only. Live instrument monitoring is independent.")
         self.run_button.setEnabled(has_session and not self.archive and not self.running)
         self.stop_button.setEnabled(has_session and not self.archive and self.running)
-        self.clear_button.setEnabled(has_session and n > 0)
+        self.clear_button.setEnabled(has_session and (n > 0 or event_count > 0) and not (self.archive and self.running))
+        if self.collapsed:
+            self.save_csv_button.setEnabled(False)
+            self.save_png_button.setEnabled(False)
+            if self.running:
+                self.cursor_check.setChecked(False)
+            self._reflow_controls()
+            return
         self.save_csv_button.setEnabled(has_session and not self.running and n > 0)
-        self.save_png_button.setEnabled(has_session and not self.running and visible_n > 0)
-        self.cursor_check.setEnabled(has_session and not self.running and visible_n > 0)
+        self.save_png_button.setEnabled(has_source and not self.running and visible_n > 0)
+        self.cursor_check.setEnabled(has_source and not self.running and visible_n > 0)
         if not self.cursor_check.isEnabled():
             self.cursor_check.setChecked(False)
         for plot in self.plots.values():
-            plot.getViewBox().setMouseEnabled(x=has_session and not self.running,
-                                              y=has_session and not self.running)
+            plot.getViewBox().setMouseEnabled(x=has_source and not self.running,
+                                              y=has_source and not self.running)
+        if self.combined_plot is not None:
+            self.combined_plot.views["voltage"].setMouseEnabled(x=has_source, y=False)
+            self.scale_controls.setEnabled(has_source)
         self.interval.setVisible(self.mode.currentData() == "last")
         self.custom_range.setVisible(self.mode.currentData() == "range")
+        self.events_check.setEnabled(bool(self.events))
+        self._reflow_controls()
 
     def _visibility_changed(self, key, checked):
         if not any(box.isChecked() for box in self.visibility.values()):
@@ -361,7 +1115,13 @@ class GraphPanel(QWidget):
             box.setChecked(True)
             box.blockSignals(False)
             return
-        self.plots[key].setVisible(checked)
+        self.plots[key].setVisible(checked and not self.combined_mode)
+        if self.combined_plot is not None:
+            self.combined_plot.set_channel_visible(key, checked)
+            if not checked:
+                for curves, dots in ((self.curves, self.dots), (self.combined_plot.curves, self.combined_plot.dots)):
+                    curves[key].setData([], [])
+                    dots[key].setData(x=[], y=[])
         self._draw_visible()
         self._synchronize_x(self._view)
         self._update_cursor()
@@ -371,14 +1131,17 @@ class GraphPanel(QWidget):
         return edit.dateTime().toMSecsSinceEpoch()/1000.0
 
     def _init_custom_range(self):
-        if len(self.rows):
+        if self._recording_view is not None and self._recording_view.count:
+            lo, hi = self._recording_view.first, self._recording_view.last
+        elif len(self.rows):
             lo, hi = float(self.rows[:, 0].min()), float(self.rows[:, 0].max())
-            # QDateTimeEdit shows whole seconds; include the entire end second.
-            lo, hi = int(np.floor(lo)), int(np.ceil(hi))
-            hi = max(hi, lo+1)
         else:
             hi = QDateTime.currentDateTime().toSecsSinceEpoch()
             lo = hi-60
+        if self._count:
+            # QDateTimeEdit shows whole seconds; include the entire end second.
+            lo, hi = int(np.floor(lo)), int(np.ceil(hi))
+            hi = max(hi, lo+1)
         self.time_from.setDateTime(QDateTime.fromSecsSinceEpoch(lo))
         self.time_to.setDateTime(QDateTime.fromSecsSinceEpoch(hi))
         self._custom_bounds = (float(lo), float(hi))
@@ -386,9 +1149,12 @@ class GraphPanel(QWidget):
     def _filter_changed(self, *_):
         if self.mode.currentData() == "range" and self._custom_bounds is None:
             self._init_custom_range()
-        self._filter_rows()
-        self.reset_view()
-        self._controls()
+        if self.session is not None and not self.archive:
+            self.refresh(force=True)
+        else:
+            self._filter_rows()
+            self.reset_view()
+            self._controls()
 
     def _apply_time_range(self):
         lo, hi = self._epoch(self.time_from), self._epoch(self.time_to)
@@ -398,47 +1164,56 @@ class GraphPanel(QWidget):
         self._custom_bounds = (lo, hi)
         self._filter_changed()
 
-    def _filter_rows(self):
-        mode = self.mode.currentData()
-        if mode == "last" and len(self.rows):
-            end = float(self.rows[:, 0].max())
-            self.filtered = filtered_rows(self.rows, end-float(self.interval.currentData()), end)
-        elif mode == "range" and self._custom_bounds is not None:
-            self.filtered = filtered_rows(self.rows, *self._custom_bounds)
-        else:
-            self.filtered = self.rows
-
-    def _filter_bounds(self):
+    def _data_bounds(self):
         mode = self.mode.currentData()
         if mode == "range" and self._custom_bounds is not None:
             return self._custom_bounds
-        if len(self.rows):
-            last = float(self.rows[:, 0].max())
-            if mode == "last":
+        if mode == "last":
+            last = (self._recording_view.last if self._recording_view is not None
+                    else float(self.rows[:, 0].max()) if len(self.rows) else None)
+            if self.events:
+                latest_event = max(e.timestamp for e in self.events)
+                last = latest_event if last is None else max(last, latest_event)
+            if last is not None:
                 return last-float(self.interval.currentData()), last
-            first = float(self.rows[:, 0].min())
-            padding = max(.05, (last-first)*.015)
-            if last-first < .1:
-                padding = 1.0
-            return first-padding, last+padding
-        now = QDateTime.currentDateTime().toMSecsSinceEpoch()/1000
-        return now-60, now
+        return -np.inf, np.inf
+
+    def _filter_rows(self):
+        if self._recording_view is not None and self._count > POINT_BUDGET:
+            self.filtered = self.rows
+            # Count was computed from original rows before any envelope.
+        else:
+            self.filtered = filtered_rows(self.rows, *self._data_bounds())
+            self._filtered_count = len(self.filtered)
+
+    def _filter_bounds(self):
+        lo, hi = self._data_bounds()
+        if isfinite(lo) and isfinite(hi):
+            return lo, hi
+        if self._recording_view is not None and self._recording_view.count:
+            first, last = self._recording_view.first, self._recording_view.last
+        elif len(self.rows):
+            first, last = float(self.rows[:, 0].min()), float(self.rows[:, 0].max())
+        elif self.events:
+            first = last = self.events[0].timestamp
+        else:
+            now = QDateTime.currentDateTime().toMSecsSinceEpoch()/1000
+            return now-60, now
+        if self.events:
+            first = min(first, min(e.timestamp for e in self.events))
+            last = max(last, max(e.timestamp for e in self.events))
+        padding = max(.05, (last-first)*.015) if last-first >= .1 else 1.0
+        return first-padding, last+padding
 
     def reset_view(self):
         self._timer.stop()
+        if self.collapsed:
+            return
         self._view = self._filter_bounds()
         self._synchronize_x(self._view)
         for key, _, _, _, column in CHANNELS:
-            values = self.filtered[:, column]
-            if len(values):
-                lo, hi = float(values.min()), float(values.max())
-                pad = max(abs(hi-lo)*.08, 0.005 if column == 2 else 0.02)
-                if hi-lo < 1e-9:
-                    pad = max(pad, abs(hi)*.02)
-                y_range = (lo-pad, hi+pad)
-            else:
-                y_range = (0.0, 1.0)
-            self.plots[key].getViewBox().setYRange(*y_range, padding=0)
+            self._set_y(key, self._y_range(self.filtered, column))
+        self._show_y_range()
         self._draw_visible()
 
     def _synchronize_x(self, span):
@@ -448,26 +1223,44 @@ class GraphPanel(QWidget):
         try:
             for plot in self.plots.values():
                 plot.getViewBox().setXRange(float(span[0]), float(span[1]), padding=0)
+            if self.combined_plot is not None:
+                self.combined_plot.set_x(span)
         finally:
             self._range_guard = False
 
     def _x_changed(self, key, span):
-        if self._range_guard or self.running or not self.visibility[key].isChecked():
+        if self.collapsed or self._range_guard or self.running:
+            return
+        if key == "combined":
+            if not self.combined_mode:
+                return
+        elif self.combined_mode or not self.visibility[key].isChecked():
             return
         self._view = (float(span[0]), float(span[1]))
         self._synchronize_x(self._view)
         self._timer.start()
 
     def _draw_visible(self):
-        if self._disposed or not self._view:
+        if self.collapsed or self._disposed or not self._view:
             return
-        rows = filtered_rows(self.filtered, *self._view)
+        if not self.archive and self._recording_view is not None and self._count > POINT_BUDGET:
+            lo, hi = self._data_bounds()
+            # Recompute from original chunks when zooming, not from the coarse preview.
+            if self._view == self._filter_bounds():
+                rows = self.filtered
+            else:
+                rows, _ = preview_rows(self._recording_view, max(lo, self._view[0]),
+                                       min(hi, self._view[1]), self._preview_cache)
+        else:
+            rows = filtered_rows(self.filtered, *self._view)
+        curves = self.combined_plot.curves if self.combined_mode else self.curves
+        dots = self.combined_plot.dots if self.combined_mode else self.dots
         for key, _, _, _, col in CHANNELS:
             if not self.visibility[key].isChecked():
                 continue
-            selected = rows[envelope_indices(rows, col)]
+            selected = rows if self.archive else rows[envelope_indices(rows, col)]
             mask = connectivity(selected)
-            self.curves[key].setData(selected[:, 0], selected[:, col], connect=mask)
+            curves[key].setData(selected[:, 0], selected[:, col], connect=mask)
             if len(selected):
                 # Isolated samples must remain visible even if no line touches them.
                 isolated = ~mask.copy()
@@ -475,10 +1268,63 @@ class GraphPanel(QWidget):
                 if len(selected) <= 250:
                     isolated[:] = True
                 points = selected[isolated]
-                self.dots[key].setData(x=points[:, 0], y=points[:, col])
+                dots[key].setData(x=points[:, 0], y=points[:, col])
             else:
-                self.dots[key].setData(x=[], y=[])
+                dots[key].setData(x=[], y=[])
+        self._draw_events()
         self._update_cursor()
+
+    def _clear_events(self):
+        for view, item in self._event_items:
+            view.removeItem(item)
+        self._event_items.clear()
+
+    def _draw_events(self):
+        if not hasattr(self, "plots") or self._disposed or self.collapsed:
+            return
+        lo, hi = self._filter_bounds() if self.mode.currentData() == "last" else self._data_bounds()
+        events = tuple(e for e in self.events if lo <= e.timestamp <= hi) if self.events_check.isChecked() else ()
+        shown = tuple(key for key, check in self.visibility.items() if check.isChecked())
+        signature = (events, self.combined_mode, shown)
+        if signature == self._event_signature:
+            return
+        self._event_signature = signature
+        self._clear_events()
+        ink = themed(OFF_RED)
+        for event in events:
+            local = datetime.fromtimestamp(event.timestamp).strftime("%Y-%m-%d %H:%M:%S.%f")[:-3]
+            outcome = ("Output OFF confirmed" if event.off_verified is True else
+                       "Output OFF NOT confirmed" if event.off_verified is False else "OFF verification pending")
+            tip = f"{event.reason} · {local} · {outcome}"
+            def add(view, item):
+                view.addItem(item, ignoreBounds=True)
+                item.setZValue(30)
+                item.setToolTip(tip)
+                self._event_items.append((view, item))
+            def line(view):
+                label = (event.reason.replace("OVERVOLTAGE_PROTECTION", "OVP")
+                         .replace("OVERCURRENT_PROTECTION", "OCP")
+                         .replace("COMMUNICATION / VERIFICATION FAILURE", "COMM / VERIFY"))
+                marker = pg.InfiniteLine(pos=event.timestamp, angle=90, movable=False,
+                        pen=pg.mkPen(ink, width=1.5, style=Qt.PenStyle.DashLine),
+                        label=label, labelOpts={"color": ink, "position": .86})
+                # A status event without a measurement still has a visual marker,
+                # fixed to the top of the line, not to an invented Y value.
+                marker.addMarker("o", position=.94, size=9)
+                add(view, marker)
+            if self.combined_mode:
+                line(self.combined_plot.views["voltage"])
+            for key, _, _, _, column in CHANNELS:
+                if key not in shown:
+                    continue
+                view = self.combined_plot.views[key] if self.combined_mode else self.plots[key].getViewBox()
+                if not self.combined_mode:
+                    line(view)
+                if event.sample is not None:
+                    ts, *values = event.sample
+                    if lo <= ts <= hi:
+                        add(view, pg.ScatterPlotItem(x=[ts], y=[values[column-1]],
+                            size=11, symbol="d", pen=pg.mkPen(ink, width=2), brush=pg.mkBrush(ink)))
 
     def _toggle_cursor(self, checked):
         self._cursor_enabled = bool(checked and not self.running and len(self.filtered))
@@ -489,49 +1335,93 @@ class GraphPanel(QWidget):
         self._update_cursor()
 
     def _line_moved(self, key, timestamp):
-        if not self._cursor_guard and self._cursor_enabled and self.visibility[key].isChecked():
+        visible = self.combined_mode if key == "combined" else not self.combined_mode and self.visibility[key].isChecked()
+        if not self._cursor_guard and self._cursor_enabled and visible:
             self._set_cursor(float(timestamp))
 
     def _plot_clicked(self, key, event):
         if not self._cursor_enabled or event.button() != Qt.MouseButton.LeftButton:
             return
-        vb = self.plots[key].getViewBox()
+        vb = self.combined_plot.views["voltage"] if key == "combined" else self.plots[key].getViewBox()
         if vb.sceneBoundingRect().contains(event.scenePos()):
             self._set_cursor(vb.mapSceneToView(event.scenePos()).x())
+
+    def _nearest_visible_row(self, timestamp):
+        lo, hi = self._view
+        f_lo, f_hi = self._data_bounds()
+        lo, hi = max(lo, f_lo), min(hi, f_hi)
+        if self._recording_view is not None and self._count > POINT_BUDGET:
+            best = None
+            distance = np.inf
+            for block in self._recording_view.blocks:
+                if block.last < lo or block.first > hi:
+                    continue
+                if max(block.first-timestamp, timestamp-block.last, 0) > distance:
+                    continue
+                rows = filtered_rows(np.frombuffer(block.data, dtype=np.float64).reshape(-1, COLUMNS), lo, hi)
+                if len(rows):
+                    row = rows[int(np.argmin(np.abs(rows[:, 0]-timestamp)))]
+                    delta = abs(row[0]-timestamp)
+                    if delta < distance:
+                        best, distance = row, delta
+            return best
+        rows = filtered_rows(self.filtered, lo, hi)
+        return rows[int(np.argmin(np.abs(rows[:, 0]-timestamp)))] if len(rows) else None
 
     def _set_cursor(self, timestamp):
         if not len(self.filtered):
             return
         # Snap to the nearest original sample, never a rendered/downsampled point.
-        visible = filtered_rows(self.filtered, *self._view)
-        if not len(visible):
+        row = self._nearest_visible_row(timestamp)
+        if row is None:
             return
-        row = visible[int(np.argmin(np.abs(visible[:, 0]-timestamp)))]
         self._cursor_time = float(row[0])
         self._update_cursor(row)
 
+    def _hide_crosshairs(self):
+        for pairs in (self.crosshairs, self.combined_plot.crosshairs if self.combined_plot is not None else {}):
+            for horizontal, marker in pairs.values():
+                horizontal.hide()
+                marker.hide()
+
     def _update_cursor(self, row=None):
+        self._hide_crosshairs()
         if not self._cursor_enabled or not len(self.filtered):
             for line in self.cursors.values():
                 line.hide()
+            if self.combined_plot is not None:
+                self.combined_plot.cursor.hide()
             self.cursor_info.hide()
             return
         if row is None:
-            visible = filtered_rows(self.filtered, *self._view)
-            if not len(visible):
+            at = self._cursor_time if self._cursor_time is not None else sum(self._view)/2
+            row = self._nearest_visible_row(at)
+            if row is None:
                 self.cursor_info.setText("Cursor: no recorded point in the visible interval.")
                 self.cursor_info.show()
                 for line in self.cursors.values():
                     line.hide()
+                if self.combined_plot is not None:
+                    self.combined_plot.cursor.hide()
                 return
-            at = self._cursor_time if self._cursor_time is not None else sum(self._view)/2
-            row = visible[int(np.argmin(np.abs(visible[:, 0]-at)))]
             self._cursor_time = float(row[0])
         self._cursor_guard = True
         try:
             for key, line in self.cursors.items():
                 line.setValue(self._cursor_time)
-                line.setVisible(self.visibility[key].isChecked())
+                line.setVisible(not self.combined_mode and self.visibility[key].isChecked())
+            if self.combined_plot is not None:
+                self.combined_plot.cursor.setValue(self._cursor_time)
+                self.combined_plot.cursor.setVisible(self.combined_mode)
+            if self.archive:
+                pairs = self.combined_plot.crosshairs if self.combined_mode else self.crosshairs
+                for key, _, _, _, column in CHANNELS:
+                    if self.visibility[key].isChecked():
+                        horizontal, marker = pairs[key]
+                        horizontal.setValue(float(row[column]))
+                        marker.setData(x=[self._cursor_time], y=[float(row[column])])
+                        horizontal.show()
+                        marker.show()
         finally:
             self._cursor_guard = False
         local = datetime.fromtimestamp(self._cursor_time).strftime("%Y-%m-%d %H:%M:%S.%f")[:-3]
@@ -545,8 +1435,11 @@ class GraphPanel(QWidget):
         self._disposed = True
         self._timer.stop()
         self._range_guard = self._cursor_guard = True
+        self._clear_events()
         for plot in self.plots.values():
             plot.close()
+        if self.combined_plot is not None:
+            self.combined_plot.dispose()
 
     def _suggested_path(self, suffix):
         name = f"{self.model}_{self.port}_{datetime.now():%Y%m%d_%H%M%S}{suffix}"
@@ -555,11 +1448,11 @@ class GraphPanel(QWidget):
     def save_csv(self, path):
         if self.session is None:
             raise ValueError("No recording selected.")
-        snapshot = self.session.recording.snapshot()
+        snapshot = self._archive_snapshot if self.archive else self.session.recording.view()
         export_csv(snapshot, path, model=self.model, port=self.port)
 
     def _png_image(self):
-        if self.running or not len(self.filtered):
+        if self.collapsed or self.running or not len(self.filtered):
             raise ValueError("Stop recording and select a non-empty time interval first.")
         # Include the device and actual visible time range so an exported graph
         # is identifiable when opened outside PowerSupplyControl.
@@ -570,9 +1463,9 @@ class GraphPanel(QWidget):
         header = int(29*ratio)
         pixmap = QPixmap(canvas.width(), canvas.height()+header)
         pixmap.setDevicePixelRatio(ratio)
-        pixmap.fill(QColor("#19212b"))
+        pixmap.fill(QColor(themed("#19212b")))
         painter = QPainter(pixmap)
-        painter.setPen(QColor("#eef2f6"))
+        painter.setPen(QColor(themed("#eef2f6")))
         lo, hi = (datetime.fromtimestamp(t) for t in self._view)
         title = (f"{self.model} · {self.port}   |   PC local time: "
                  f"{lo:%Y-%m-%d %H:%M:%S} — {hi:%Y-%m-%d %H:%M:%S}")
@@ -582,6 +1475,8 @@ class GraphPanel(QWidget):
         return pixmap
 
     def save_png(self, path):
+        if self.file_recording is not None and Path(path).resolve() == self.file_recording.path:
+            raise ValueError("Cannot overwrite the source measurement CSV.")
         if not self._png_image().save(str(path), "PNG"):
             raise OSError(f"Cannot save PNG: {path}")
 
@@ -592,7 +1487,7 @@ class GraphPanel(QWidget):
     def choose_csv(self):
         if not self.save_csv_button.isEnabled():
             return
-        snapshot = self.session.recording.snapshot()
+        snapshot = self._archive_snapshot if self.archive else self.session.recording.view()
         model, port = self.model, self.port
         path, _ = QFileDialog.getSaveFileName(self, "Save graph data", self._suggested_path(".csv"),
                                               "CSV files (*.csv)")
@@ -614,11 +1509,14 @@ class GraphPanel(QWidget):
         except Exception as exc:
             self.notify(str(exc), True)
             return
+        protected_source = self.file_recording.path if self.file_recording is not None else None
         path, _ = QFileDialog.getSaveFileName(self, "Save graphs", self._suggested_path(".png"),
                                               "PNG images (*.png)")
         if path:
             try:
                 path = self._with_suffix(path, ".png")
+                if protected_source is not None and Path(path).resolve() == protected_source:
+                    raise ValueError("Cannot overwrite the source measurement CSV.")
                 if not pixmap.save(path, "PNG"):
                     raise OSError(f"Cannot save PNG: {path}")
                 self.notify(f"Saved graph image to {path}")
@@ -627,45 +1525,165 @@ class GraphPanel(QWidget):
 
 
 class ArchiveDialog(QDialog):
-    """Review recorded data from disconnected sessions until app exit."""
+    """Review disconnected sessions or one read-only CSV, without a transport."""
     def __init__(self, parent=None, *, notify=None):
         super().__init__(parent)
+        self.setWindowFlags(Qt.WindowType.Window | Qt.WindowType.WindowTitleHint
+                            | Qt.WindowType.WindowSystemMenuHint
+                            | Qt.WindowType.WindowMinMaxButtonsHint
+                            | Qt.WindowType.WindowCloseButtonHint)
         self.setWindowTitle("Offline recordings")
-        self.resize(1050, 700)
+        screen = self.screen().availableGeometry()
+        self.resize(min(1050, screen.width()-20), min(700, screen.height()-55))
         self.setMinimumSize(640, 400)
+        self.setSizeGripEnabled(True)
         root = QVBoxLayout(self)
+        self._entries = []
+        self._file = None
+        self._selected_entries = []
+        self._notify = notify
+        self._future = None
+        self._cancel_import = Event()
+        self._executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="CSV-import")
+        self._import_timer = QTimer(self)
+        self._import_timer.setInterval(50)
+        self._import_timer.timeout.connect(self._finish_import)
+        self._disposed = False
+
+        header = QHBoxLayout()
+        self.open_csv_button = _button("Open CSV", self.choose_file, "primary")
+        self.open_csv_button.setAutoDefault(False)
+        self.open_csv_button.setDefault(False)
         self.selector = QComboBox()
+        self.selector.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        self.selector.setMinimumContentsLength(14)
         self.selector.currentIndexChanged.connect(self._selected)
-        root.addWidget(self.selector)
+        self.display_mode = QComboBox()
+        self.display_mode.addItem("Separate graphs", False)
+        self.display_mode.addItem("Combined graph", True)
+        header.addWidget(self.open_csv_button)
+        header.addWidget(self.selector, 1)
+        header.addSpacing(6)
+        header.addWidget(self.display_mode)
+        root.addLayout(header)
         self.panel = GraphPanel(archive=True, notify=self._report)
         root.addWidget(self.panel, 1)
-        self.notice = _muted("Recordings are held in memory until the application exits.")
+        self.display_mode.currentIndexChanged.connect(
+            lambda *_: self.panel.set_layout_mode(self.display_mode.currentData()))
+        self.notice = _muted("Open a measurement CSV or select a stopped session.")
         self.notice.setWordWrap(True)
+        self.notice.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
         root.addWidget(self.notice)
-        self._notify = notify
-        self._entries = []
+        self._rebuild_selector()
 
     def _report(self, message, error=False):
         self.notice.setText(message)
+        self.notice.setObjectName("error" if error else "muted")
+        self.notice.style().unpolish(self.notice)
+        self.notice.style().polish(self.notice)
         if self._notify:
             self._notify(message, error)
 
     def set_entries(self, entries):
-        self._entries = entries
+        self._entries = list(entries)
+        self._rebuild_selector()
+
+    def _rebuild_selector(self, *, select_file=False):
+        previous = self.panel.file_recording or self.panel.session
         self.selector.blockSignals(True)
         self.selector.clear()
-        for session, model, port in entries:
-            snap = session.recording.snapshot()
-            rows = data_array(snap)
-            first = datetime.fromtimestamp(rows[0, 0]).strftime("%Y-%m-%d %H:%M:%S") if len(rows) else "Empty"
-            self.selector.addItem(f"{model} · {port} · {first} · {snap.count:,} points")
+        self._selected_entries = []
+        selected_index = -1
+        if self._file is not None:
+            data = self._file
+            self.selector.addItem(f"CSV · {data.model} · {data.port} · {data.path.name} · {data.snapshot.count:,} points")
+            self._selected_entries.append(("file", data))
+            if select_file or previous is data:
+                selected_index = 0
+        for session, model, port in self._entries:
+            running, count, _ = session.recording.status()
+            if running or not (count or session.recording.event_count()):
+                continue
+            # Full recording bytes are only copied when a source is selected.
+            if session is previous and selected_index < 0:
+                selected_index = len(self._selected_entries)
+            self.selector.addItem(f"Session · {model} · {port} · {count:,} points")
+            self._selected_entries.append(("session", (session, model, port)))
+        if self._selected_entries:
+            self.selector.setCurrentIndex(max(0, selected_index))
+            self.selector.setEnabled(True)
+        else:
+            self.selector.addItem("No stopped recordings")
+            self.selector.setEnabled(False)
         self.selector.blockSignals(False)
         self._selected()
 
     def _selected(self, *_):
         i = self.selector.currentIndex()
-        if 0 <= i < len(self._entries):
-            session, model, port = self._entries[i]
-            self.panel.bind(session, model=model, port=port)
+        if 0 <= i < len(self._selected_entries):
+            kind, source = self._selected_entries[i]
+            if kind == "file":
+                self.panel.bind_file(source)
+                self._report(f"CSV · {source.path} · read-only · PC local time")
+            else:
+                session, model, port = source
+                if session.recording.status()[0]:
+                    self.panel.bind(None)
+                    self._report("Stop the recording in the main window before opening it.", True)
+                    return
+                self.panel.bind(session, model=model, port=port)
+                self._report("Session snapshot · original samples are held in memory until application exit.")
         else:
             self.panel.bind(None)
+            self._report("Open a measurement CSV or select a stopped session.")
+
+    def choose_file(self):
+        path, _ = QFileDialog.getOpenFileName(self, "Open graph recording", str(Path.home()),
+                                             "Measurement CSV (*.csv)")
+        if path:
+            self.open_file(path)
+
+    def open_file(self, path):
+        if self._disposed or self._future is not None:
+            return
+        self._cancel_import = Event()
+        self.open_csv_button.setEnabled(False)
+        self._report(f"Reading {Path(path).name}…")
+        self._future = self._executor.submit(load_csv, path, cancelled=self._cancel_import.is_set)
+        self._import_timer.start()
+
+    def _finish_import(self):
+        if self._future is None or not self._future.done():
+            return
+        future, self._future = self._future, None
+        self._import_timer.stop()
+        if self._disposed:
+            return
+        self.open_csv_button.setEnabled(True)
+        try:
+            recording = future.result()
+        except ImportCancelled:
+            self._report("CSV import cancelled.")
+        except Exception as exc:
+            self._report(f"Cannot open CSV: {exc}", True)
+        else:
+            if self._cancel_import.is_set():
+                return
+            # Only replace the previously loaded file after a successful import.
+            self._file = recording
+            self._rebuild_selector(select_file=True)
+
+    def closeEvent(self, event):
+        self._cancel_import.set()
+        if not self._disposed and not self.panel._disposed:
+            self.panel.bind(None)  # release full-resolution session graphics/snapshot
+        super().closeEvent(event)
+
+    def dispose(self):
+        if self._disposed:
+            return
+        self._disposed = True
+        self._cancel_import.set()
+        self._import_timer.stop()
+        self._executor.shutdown(wait=False, cancel_futures=True)
+        self.panel.dispose()

@@ -50,7 +50,7 @@ class RecordingTests(unittest.TestCase):
         self.assertEqual(len(list(s.rows())), 15000)
         self.assertEqual(r.status()[1], 0)
 
-    def test_csv_exports_all_original_samples_with_utc_and_segment(self):
+    def test_csv_exports_all_original_samples_with_local_time_and_segment(self):
         r = Recording()
         r.start()
         r.append(1760000000.125, 1.23456789, .123456789)
@@ -70,7 +70,10 @@ class RecordingTests(unittest.TestCase):
             self.assertEqual(len(rows), 2)
             self.assertEqual(float(rows[0]["voltage_v"]), 1.23456789)
             self.assertEqual(float(rows[0]["power_w"]), 1.23456789*.123456789)
-            self.assertTrue(rows[0]["timestamp_utc"].endswith("+00:00"))
+            self.assertNotIn("timestamp_utc", rows[0])
+            from datetime import datetime
+            self.assertAlmostEqual(datetime.fromisoformat(rows[0]["timestamp_local"]).timestamp(), 1760000000.125)
+            self.assertEqual(tuple(reader.fieldnames), ("port", "model", "segment", "timestamp_local", "voltage_v", "current_a", "power_w"))
             self.assertEqual([int(row["segment"]) for row in rows], [1, 2])
             self.assertEqual(rows[0]["model"], "E3645A")
             self.assertEqual(rows[0]["port"], "COM35")

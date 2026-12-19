@@ -1,29 +1,50 @@
 """Persistent, independent device sessions; no Qt dependency."""
 
 from concurrent.futures import Future
-from dataclasses import dataclass, replace
+from dataclasses import asdict, dataclass, replace
+from datetime import datetime, timezone
 from enum import StrEnum
 from math import isfinite
 from threading import Condition, RLock, Thread
 from time import monotonic, sleep
 from typing import Callable, Sequence
+from uuid import uuid4
 import os
 import re
 
+from .activity_log import ActivityLog
 from .discovery import open_identified_device
 from .drivers.base import (
     ControlRejected, DeviceState, MemorySlotInfo,
-    OutputRange, PowerSupplyDriver,
+    OutputRange, PowerSupplyDriver, RegulationMode, CommandVerificationError, RecalledSettings,
 )
 from .drivers.factory import create_driver
 from .identity import DeviceIdentity
 from .memory import ConfigurationObservation, RecalledSlot, list_memory, recall_slots
+from .protection import CCMonitor, HardwareProtection, ProtectionStatus, validate_timeout
 from .progress import MemoryProgress, ReadingProgress
 from .recording import Recording
 from .registry import DeviceProfile, DeviceRegistry
 from .state_reader import acquire_state
 from .transport.base import Transport
 from .transport.serial_transport import SerialSettings, SerialTransport
+
+
+class PollingMode(StrEnum):
+    SLOW = "SLOW"
+    FAST = "FAST"
+
+
+FULL_POLL_SECONDS = 2.0
+SLOW_DELAYS_MS = (500, 1000, 2000, 5000, 10000)
+FAST_DELAYS_MS = (20, 50, 100, 150, 200, 250, 500, 750, 1000, 2000, 5000, 10000)
+
+
+def validate_poll_interval(interval: float, mode: PollingMode = PollingMode.SLOW) -> float:
+    minimum = 0.02 if mode == PollingMode.FAST else 0.1
+    if isinstance(interval, bool) or not isfinite(interval) or interval < minimum:
+        raise ValueError(f"Poll interval must be finite and at least {minimum:g} s for {mode.value}.")
+    return float(interval)
 
 
 class SessionStatus(StrEnum):
@@ -55,6 +76,9 @@ class SessionSnapshot:
     error: str | None = None
     samples: int = 0
     configurations: tuple[ConfigurationObservation, ...] = ()
+    full_state_timestamp: datetime | None = None
+    protection: ProtectionStatus | None = None
+    verification_pending: bool = False
 
     @property
     def state_is_current(self) -> bool:
@@ -84,6 +108,10 @@ class _Result:
     value: object = None
     state: DeviceState | None = None
     memory: tuple[MemorySlotInfo, ...] | None = None
+    partial: bool = False
+    verify_after: str = ""  # all (full), status (compact), output (OFF only)
+    await_measurements: bool = True
+    refresh_now: bool = False
 
 
 @dataclass(slots=True)
@@ -91,6 +119,12 @@ class _Request:
     name: str
     run: Callable[[PowerSupplyDriver], _Result]
     future: Future
+    command_id: str
+    submitted_at: float
+
+
+class _PollInterrupted(Exception):
+    """Yield between complete SCPI transactions for a waiting OFF command."""
 
 
 class DeviceSession:
@@ -103,21 +137,43 @@ class DeviceSession:
 
     def __init__(self, settings: SerialSettings, registry: DeviceRegistry,
                  transport_factory: Callable[[SerialSettings], Transport],
-                 *, poll_interval: float, display: bool, refresh_on_connect: bool = False):
+                 *, poll_interval: float, display: bool, refresh_on_connect: bool = False,
+                 poll_mode: PollingMode = PollingMode.SLOW, activity_log: ActivityLog | None = None,
+                 protect: bool = False, previous_protection: ProtectionStatus | None = None):
         self.settings = settings
+        self.activity_log = activity_log
+        self.session_id = uuid4().hex
         self._registry = registry
         self._transport_factory = transport_factory
-        self._interval = poll_interval
+        self._poll_mode = PollingMode(poll_mode)
+        self._interval = validate_poll_interval(poll_interval, self._poll_mode)
         self._display = display
         self._refresh_on_connect = refresh_on_connect
         self._condition = Condition(RLock())
         self.recording = Recording(gap_seconds=max(5.0, poll_interval*3))
         self._snapshot = SessionSnapshot(settings.port, SessionStatus.CONNECTING,
                                          operation="Connect")
+        self._protect = protect
+        self._cc_monitor = CCMonitor()
+        if protect:
+            self._snapshot = replace(self._snapshot, protection=
+                replace(previous_protection, hardware=None, off_verified=False) if previous_protection else ProtectionStatus())
         self._stop = False
         self._request: _Request | None = None
         self._running = False
+        self._protection_uncertain = False
+        self._expected_control = None
+        self._failure_event = None
+        self._active_trip_event = None
         self._thread = Thread(target=self._worker, name=f"PowerSupply-{settings.port}", daemon=False)
+
+    @property
+    def poll_interval(self) -> float:
+        return self._interval
+
+    @property
+    def poll_mode(self) -> PollingMode:
+        return self._poll_mode
 
     @property
     def snapshot(self) -> SessionSnapshot:
@@ -128,7 +184,41 @@ class DeviceSession:
     def alive(self) -> bool:
         return self._thread.is_alive()
 
+    def _log(self, event, **fields):
+        if self.activity_log is not None:
+            identity = self._snapshot.identity
+            self.activity_log.emit(event, port=self.settings.port,
+                                   model=identity.model if identity else None,
+                                   session_id=self.session_id, **fields)
+
+    def _log_context(self, event="session_context"):
+        with self._condition:
+            s = self._snapshot
+            self._log(event, status=s.status.value,
+                      identity=asdict(s.identity) if s.identity else None,
+                      baudrate=self.settings.baudrate, framing=f"{self.settings.bytesize}{self.settings.parity}{self.settings.stopbits}",
+                      polling_mode=self._poll_mode.value, polling_delay_ms=self._interval * 1000,
+                      response_timeout_s=self.settings.timeout, dsrdtr=self.settings.dsrdtr,
+                      refresh_on_connect=self._refresh_on_connect,
+                      protection=asdict(s.protection) if s.protection else None)
+
+    def _log_state(self, state, *, sample=None, full_state_timestamp=None, event="measurement", **fields):
+        if self.activity_log is None or not self.activity_log.status.accepting:
+            return
+        if event == "measurement" and not self.activity_log.wants_measurement(self.session_id):
+            return
+        self._log(event, sample=sample,
+                  sampled_at_local=state.timestamp_utc.astimezone().isoformat(timespec="microseconds"),
+                  voltage_v=state.measured_voltage, current_a=state.measured_current,
+                  power_w=state.measured_power, output_enabled=state.output_enabled,
+                  voltage_setpoint_v=state.voltage_setpoint, current_limit_a=state.current_limit,
+                  output_range=state.output_range.value, regulation_mode=state.regulation_mode.value,
+                  faults=state.faults, condition_register=state.condition_register,
+                  full_state_at_local=full_state_timestamp.astimezone().isoformat(timespec="microseconds") if full_state_timestamp else None,
+                  **fields)
+
     def _start(self) -> None:
+        self._log_context("connect_requested")
         self._thread.start()
 
     def _publish(self, **changes) -> None:
@@ -142,6 +232,29 @@ class DeviceSession:
                 state = current.state
                 self.recording.append(state.timestamp_utc.timestamp(),
                                       state.measured_voltage, state.measured_current)
+            if current.identity is not None and current.identity != previous.identity:
+                self._log_context("identified")
+            if current.status != previous.status or current.error != previous.error:
+                self._log("session_status", status=current.status.value, error=current.error)
+            if current.operation != previous.operation:
+                self._log("operation", operation=current.operation)
+            if (current.state is not None and current.state is not previous.state
+                    and self.activity_log is not None and self.activity_log.status.accepting):
+                def controls(state):
+                    if state is None:
+                        return None
+                    return dict(output_enabled=state.output_enabled,
+                                voltage_setpoint_v=state.voltage_setpoint,
+                                current_limit_a=state.current_limit,
+                                output_range=state.output_range.value,
+                                regulation_mode=state.regulation_mode.value,
+                                condition_register=state.condition_register, faults=state.faults)
+                observed = controls(current.state)
+                if observed != controls(previous.state):
+                    self._log("state_changed", **observed, verification_pending=current.verification_pending)
+            if current.samples > previous.samples and current.state is not None:
+                self._log_state(current.state, sample=current.samples,
+                                full_state_timestamp=current.full_state_timestamp)
             self._condition.notify_all()
 
     def start_recording(self) -> None:
@@ -149,12 +262,15 @@ class DeviceSession:
             if self._stop or self._snapshot.status != SessionStatus.READY:
                 raise SessionUnavailable("Recording requires a connected device.")
             self.recording.start()
+            self._log("graph_run")
 
     def stop_recording(self) -> None:
         self.recording.stop()
+        self._log("graph_stop")
 
     def clear_recording(self) -> None:
         self.recording.clear()
+        self._log("graph_clear")
 
     def _progress(self, event: ReadingProgress | MemoryProgress) -> None:
         self._publish(progress=event)
@@ -165,25 +281,49 @@ class DeviceSession:
         with self._condition:
             if self._snapshot.status in (SessionStatus.ERROR, SessionStatus.DISCONNECTED):
                 return
+            if not self._stop:
+                self._log("disconnect_requested")
             self._stop = True
             pending, self._request = self._request, None
             self._publish(status=SessionStatus.DISCONNECTING, progress=None)
         if pending is not None:
             pending.future.cancel()
+            self._log("command_result", command=pending.name, command_id=pending.command_id,
+                      outcome="cancelled", error="Disconnected before execution.")
 
     def join(self, timeout: float | None = None) -> bool:
         """Wait for worker exit (and serial close). Not for use on the GUI thread."""
         self._thread.join(timeout)
         return not self.alive
 
-    def _submit(self, name: str, fn: Callable[[PowerSupplyDriver], _Result]) -> Future:
+    def _submit(self, name: str, fn: Callable[[PowerSupplyDriver], _Result], *, start_capture=False,
+                parameters=None) -> Future:
         with self._condition:
-            if self._stop or self._snapshot.status != SessionStatus.READY:
-                raise SessionUnavailable(f"{self.settings.port}: session is not READY.")
-            if self._request is not None or self._running:
-                raise SessionBusy(f"{self.settings.port}: another command is in progress.")
+            command_id = uuid4().hex
+            self._log("command_requested", command=name, command_id=command_id, parameters=parameters or {})
+            try:
+                if self._stop or self._snapshot.status != SessionStatus.READY:
+                    raise SessionUnavailable(f"{self.settings.port}: session is not READY.")
+                if (self._protect and self._snapshot.protection.trip_reason and
+                        name in ("Output ON", "Range", "Save slot", "Recall slots", "Refresh configurations")):
+                    raise SessionUnavailable("TRIPPED: reset protection first.")
+                if self._request is not None or self._running:
+                    raise SessionBusy(f"{self.settings.port}: another command is in progress.")
+            except SessionUnavailable as exc:
+                self._log("command_result", command=name, command_id=command_id,
+                          outcome="rejected", error=str(exc))
+                raise
             future = Future()
-            self._request = _Request(name, fn, future)
+            if start_capture:
+                if not self.recording.status()[0]:
+                    self.recording.start()
+                    state = self._snapshot.state
+                    # Record a real cached pre-ON measurement, never fabricate a sample.
+                    if self._protect and state is not None and not self._snapshot.verification_pending:
+                        self.recording.append(state.timestamp_utc.timestamp(),
+                                              state.measured_voltage, state.measured_current)
+                    self._log("graph_run", automatic=True)
+            self._request = _Request(name, fn, future, command_id, monotonic())
             self._publish(operation=name, error=None, progress=None)
             return future
 
@@ -194,29 +334,254 @@ class DeviceSession:
     def refresh(self) -> Future[DeviceState]:
         return self._submit("Read state", lambda d: self._state_result(d.read_state()))
 
+    def _confirmed_state(self, d, *, for_enable=False):
+        """Use a recent observed snapshot, otherwise refresh before mutation."""
+        snap = self.snapshot
+        limit = max(2.5, self._interval * 1.5)
+        now = datetime.now(timezone.utc)
+        fresh = (snap.state is not None and snap.full_state_timestamp is not None
+                 and not snap.verification_pending
+                 and (now-snap.state.timestamp_utc).total_seconds() <= limit
+                 and (now-snap.full_state_timestamp).total_seconds() <= limit)
+        if not fresh or (for_enable and self._protection_uncertain):
+            state = self._observe(d, d.read_state())
+            self._publish(state=state, samples=self.snapshot.samples+1,
+                          full_state_timestamp=state.timestamp_utc, verification_pending=False)
+            if for_enable:
+                self._read_protection(d)
+        else:
+            state = snap.state
+        return state
+
+    def get_setpoints(self) -> Future[DeviceState]:
+        def run(d):
+            before = self.snapshot.state
+            state = d.read_setpoints_only(before)
+            if (state.voltage_setpoint, state.current_limit) != (before.voltage_setpoint, before.current_limit):
+                self._protection_uncertain = True
+            return _Result(value=state, state=state, partial=True, await_measurements=False,
+                           refresh_now=state.output_enabled)
+        return self._submit("Get setpoints", run)
+
+    def _update_protection(self, **changes):
+        if self._protect:
+            previous = self.snapshot.protection
+            updated = replace(previous, **changes)
+            if updated != previous:
+                self._publish(protection=updated)
+                self._log("protection_status", **asdict(updated))
+
+    def _read_protection(self, d):
+        if self._protect:
+            hardware = d.read_protection()
+            self._update_protection(hardware=hardware)
+            self._protection_uncertain = False
+            return hardware
+
+    def get_hardware_protection(self) -> Future[HardwareProtection]:
+        """Read actual protection without changing output or thresholds."""
+        if not self._protect:
+            raise ControlRejected("Protection not enabled for this session.")
+        return self._submit("Read hardware protection",
+                            lambda d: _Result(value=self._read_protection(d)))
+
+    def _observe(self, d, state, *, sampled=True):
+        if not self._protect:
+            return state
+        settings = self.snapshot.protection
+        if settings.trip_reason:
+            # A hardware/front-panel change must not re-energize a latched session.
+            if state.output_enabled:
+                return self._shutdown_trip(d, state, settings.trip_reason, sampled=sampled)
+            self.recording.confirm_event(self._active_trip_event, off_verified=True)
+            self._update_protection(off_verified=True)
+            return state
+        reason = self._cc_monitor.observe(state, settings, monotonic())
+        return self._shutdown_trip(d, state, reason, sampled=sampled) if reason else state
+
+    def _shutdown_trip(self, d, state, reason, *, sampled=True):
+        # One event per latch, even if OFF enforcement must be repeated.
+        # A status-only observation has no new measurement; never attach stale V/I.
+        fresh = sampled and isinstance(state, DeviceState)
+        detection = datetime.now(timezone.utc).timestamp()
+        if not self.snapshot.protection.trip_reason:
+            sample = (state.timestamp_utc.timestamp(), state.measured_voltage,
+                      state.measured_current, state.measured_power) if fresh else None
+            self._active_trip_event = self.recording.add_event(detection, reason, sample=sample)
+        event_id = self._active_trip_event
+        self._update_protection(trip_reason=reason, off_verified=False)
+        self._log("protection_trip", reason=reason, output_enabled=state.output_enabled,
+                  voltage_v=state.measured_voltage if fresh else None,
+                  current_a=state.measured_current if fresh else None)
+        # Preserve the last genuinely acquired energized sample before OFF.
+        if fresh:
+            self._publish(state=state, samples=self.snapshot.samples+1)
+        try:
+            d.set_output(False)
+            self.recording.confirm_event(event_id, off_verified=True)
+            self._update_protection(off_verified=True)
+            partial = state if isinstance(state, DeviceState) else self.snapshot.state
+            if partial is not None:
+                self._publish(state=replace(partial, output_enabled=False, regulation_mode=RegulationMode.OFF),
+                              verification_pending=True)
+            self._log("protection_shutdown", output_off_verified=True)
+            after = d.read_state()
+            if after.output_enabled:
+                raise RuntimeError("Output resumed after protection shutdown.")
+        except Exception as exc:
+            self.recording.confirm_event(event_id, off_verified=False)
+            self._update_protection(off_verified=False)
+            self._log("protection_shutdown", output_off_verified=False, error=str(exc))
+            raise RuntimeError(f"TRIPPED: {reason}; output OFF NOT confirmed: {exc}") from exc
+        try:
+            d.beep()
+        except Exception as exc:
+            self._log("protection_beep_error", error=str(exc))
+            # A failed serial command may leave an uncertain stream; fail closed.
+            raise
+        return after
+
+    def set_software_protection(self, *, enabled: bool, timeout_ms: int) -> Future:
+        validate_timeout(timeout_ms)
+        if not self._protect:
+            raise ControlRejected("Protection not enabled for this session.")
+        if not isinstance(enabled, bool):
+            raise ControlRejected("CC enable must be Boolean.")
+        def run(d):
+            state = self._confirmed_state(d)
+            if self.snapshot.protection.trip_reason:
+                raise ControlRejected("Reset trip before changing CC settings.")
+            policy = self.snapshot.protection
+            self._update_protection(cc_enabled=enabled, cc_timeout_ms=timeout_ms)
+            if (policy.cc_enabled, policy.cc_timeout_ms) != (enabled, timeout_ms):
+                self._cc_monitor.reset()
+            return _Result(value=state, refresh_now=True)
+        return self._submit("Set CC protection", run, parameters={"enabled": enabled, "timeout_ms": timeout_ms})
+
+    def set_hardware_protection(self, hardware: HardwareProtection, *, auto_thresholds: bool) -> Future:
+        if not self._protect:
+            raise ControlRejected("Protection not enabled for this session.")
+        def run(d):
+            state = self._confirmed_state(d)
+            if self.snapshot.protection.trip_reason:
+                raise ControlRejected("Reset trip before changing hardware protection.")
+            state = d.read_setpoints_only(state)
+            actual = d.set_protection(hardware, voltage=state.voltage_setpoint, current=state.current_limit, verified_before=state)
+            self._update_protection(hardware=actual, auto_thresholds=bool(auto_thresholds))
+            self._protection_uncertain = False
+            return _Result(value=state, refresh_now=True)
+        return self._submit("Set hardware protection", run, parameters={
+            **asdict(hardware), "auto_thresholds": auto_thresholds})
+
+    def reset_trip(self) -> Future:
+        if not self._protect or not self.snapshot.protection.trip_reason:
+            raise ControlRejected("No latched protection trip.")
+        def run(d):
+            state = d.clear_protection_trip()
+            self._read_protection(d)
+            self._cc_monitor.reset()
+            self._active_trip_event = None
+            self._update_protection(trip_reason=None, off_verified=True)
+            self._log("protection_reset", output_off_verified=True)
+            return self._state_result(state)
+        return self._submit("Reset trip", run)
+
     def set_setpoints(self, *, voltage: float | None = None,
                       current: float | None = None, allow_live: bool = False,
                       expected_output: bool | None = None,
                       expected_range: OutputRange | None = None) -> Future[DeviceState]:
-        return self._submit("Setpoints", lambda d: self._state_result(
-            d.set_setpoints(voltage=voltage, current=current, allow_live=allow_live,
-                            expected_output=expected_output, expected_range=expected_range)))
+        def run(d):
+            if self._protect:
+                before = self._confirmed_state(d)
+                observed = d.read_control_state(before)
+                observed = self._observe(d, observed, sampled=False)
+                before = replace(observed, output_range=d._read_range())
+                if expected_output is not None and before.output_enabled != expected_output:
+                    raise ControlRejected("Output changed since request.")
+                if expected_range is not None and before.output_range != expected_range:
+                    raise ControlRejected("Range changed since request.")
+                v = before.voltage_setpoint if voltage is None else voltage
+                i = before.current_limit if current is None else current
+                d._validate_setpoints(v, i, before.output_range)
+                # Use the last confirmed policy. The GUI can propose new
+                # thresholds, but this command never programs protection.
+                settings = self.snapshot.protection
+                hw = settings.hardware
+                if settings.trip_reason and before.output_enabled:
+                    raise ControlRejected("Output must be OFF after trip.")
+                hw.check_setpoints(v, i)
+                state = d.set_setpoints(voltage=voltage, current=current, allow_live=allow_live,
+                             expected_output=expected_output, expected_range=expected_range,
+                             verified_before=before, compact=True)
+                return _Result(value=state, state=state, partial=True, verify_after="status")
+            return self._state_result(d.set_setpoints(voltage=voltage, current=current, allow_live=allow_live,
+                            expected_output=expected_output, expected_range=expected_range))
+        return self._submit("Setpoints", run,
+            parameters={"voltage_v": voltage, "current_limit_a": current, "allow_live": allow_live,
+                        "expected_output": expected_output, "expected_range": expected_range})
 
     def set_range(self, output_range: OutputRange) -> Future[DeviceState]:
-        return self._submit("Range", lambda d: self._state_result(d.set_range(output_range)))
+        def run(d):
+            if not self._protect:
+                return self._state_result(d.set_range(output_range))
+            before = self._confirmed_state(d)
+            if self.snapshot.protection.trip_reason:
+                raise ControlRejected("TRIPPED: reset protection first.")
+            state = d.set_range(output_range, verified_before=before, compact=True)
+            return _Result(value=state, state=state, partial=True, verify_after="status")
+        return self._submit("Range", run, parameters={"range": output_range})
 
     def set_output(self, enabled: bool, *, confirm_output_on: bool = False,
                    expected_voltage: float | None = None,
                    expected_current: float | None = None,
-                   expected_range: OutputRange | None = None) -> Future[DeviceState]:
+                   expected_range: OutputRange | None = None,
+                   auto_record: bool = False) -> Future[DeviceState]:
         if not isinstance(enabled, bool):
             raise ControlRejected("Output state must be a Boolean.")
         if enabled and confirm_output_on is not True:
             raise ControlRejected("Enabling output requires explicit confirmation.")
-        return self._submit("Output ON" if enabled else "Output OFF",
-                            lambda d: self._state_result(d.set_output_state(
-                                enabled, expected_voltage=expected_voltage,
-                                expected_current=expected_current, expected_range=expected_range)))
+
+        def pre_enable(state: DeviceState) -> None:
+            # Use the actual fully verified pre-ON acquisition already made by
+            # the driver, without querying the instrument a second time.
+            self._publish(state=state, samples=self.snapshot.samples+1,
+                          full_state_timestamp=state.timestamp_utc)
+
+        def run(d: PowerSupplyDriver) -> _Result:
+            if self._protect:
+                if not enabled:
+                    # Never insert a pre-read ahead of OFF. The last measured
+                    # values are marked stale until a real background acquisition.
+                    state = d.switch_output_quick(False, self.snapshot.state)
+                    return _Result(value=state, state=state, partial=True, verify_after="output")
+                before = self._confirmed_state(d, for_enable=True)
+                p = self.snapshot.protection
+                if p.trip_reason or before.faults or before.regulation_mode == RegulationMode.UNKNOWN:
+                    raise ControlRejected("Output enable blocked by trip, fault or unknown state.")
+                if expected_voltage is None or expected_current is None:
+                    raise ControlRejected("Enabling requires expected setpoints.")
+                if expected_range is not None and before.output_range != expected_range:
+                    raise ControlRejected("Range changed since output request.")
+                d._validate_setpoints(expected_voltage, expected_current, before.output_range)
+                d._validate_readback_setpoints(before)
+                try:
+                    d._verify_setpoints(before, expected_voltage, expected_current)
+                except CommandVerificationError as exc:
+                    raise ControlRejected(str(exc)) from exc
+                p.hardware.check_setpoints(before.voltage_setpoint, before.current_limit)
+                if before.output_enabled:
+                    return _Result(value=before)
+                state = d.switch_output_quick(True, before)
+                return _Result(value=state, state=state, partial=True, verify_after="all")
+            return self._state_result(d.set_output_state(
+                enabled, expected_voltage=expected_voltage,
+                expected_current=expected_current, expected_range=expected_range,
+                before_enable=pre_enable if enabled and auto_record else None))
+
+        return self._submit("Output ON" if enabled else "Output OFF", run,
+                            start_capture=enabled and auto_record,
+                            parameters={"enabled": enabled, "expected_voltage_v": expected_voltage,
+                                        "expected_current_a": expected_current, "expected_range": expected_range})
 
     def read_memory(self, *, display: bool = False) -> Future[tuple[MemorySlotInfo, ...]]:
         def run(d: PowerSupplyDriver) -> _Result:
@@ -230,11 +595,21 @@ class DeviceSession:
                               if item.number not in slots)
             self._publish(configurations=remaining)
 
-    def _remember_observation(self, slot: int, state: DeviceState, source: str) -> None:
+    def _remember_observation(self, slot: int, state: DeviceState | RecalledSettings, source: str) -> None:
         with self._condition:
             records = {item.number: item for item in self._snapshot.configurations}
             records[slot] = ConfigurationObservation.from_state(slot, state, source)
             self._publish(configurations=tuple(records[n] for n in sorted(records)))
+            if isinstance(state, RecalledSettings):
+                self._log("memory_observation", slot=slot, source=source,
+                          sampled_at_local=state.timestamp_utc.astimezone().isoformat(timespec="microseconds"),
+                          voltage_setpoint_v=state.voltage_setpoint, current_limit_a=state.current_limit,
+                          output_range=state.output_range.value, output_enabled=state.output_enabled,
+                          condition_register=state.condition_register, faults=state.faults,
+                          regulation_mode=state.regulation_mode.value)
+            else:
+                self._log_state(state, full_state_timestamp=state.timestamp_utc,
+                                event="memory_observation", slot=slot, source=source)
 
     def save_slot(self, slot: int, *, confirm_overwrite: bool = False) -> Future[DeviceState]:
         def run(d: PowerSupplyDriver) -> _Result:
@@ -244,7 +619,7 @@ class DeviceSession:
             state = d.save_memory_slot(slot, confirm_overwrite=confirm_overwrite)
             self._remember_observation(slot, state, "save")
             return self._state_result(state)
-        return self._submit("Save slot", run)
+        return self._submit("Save slot", run, parameters={"slot": slot})
 
     def recall_slots(self, slots: Sequence[int], *, confirm_unloaded: bool = False,
                      display: bool = False) -> Future[tuple[RecalledSlot, ...]]:
@@ -252,12 +627,17 @@ class DeviceSession:
         def run(d: PowerSupplyDriver) -> _Result:
             if confirm_unloaded is True:
                 self._forget_observations(selected)
+            def completed(r):
+                self._remember_observation(r.number, r.state, "recall")
+                if self._protect:
+                    self._observe(d, r.state)
+                    if self.snapshot.protection.trip_reason:
+                        raise ControlRejected("Recall stopped: protection tripped.")
             result = tuple(recall_slots(d, selected, confirm_unloaded=confirm_unloaded,
                                         display=display, on_progress=self._progress,
-                                        on_slot=lambda r: self._remember_observation(
-                                            r.number, r.state, "recall")))
+                                        on_slot=completed))
             return _Result(value=result, state=result[-1].state)
-        return self._submit("Recall slots", run)
+        return self._submit("Recall slots", run, parameters={"slots": selected})
 
     def _scan_configurations(self, d: PowerSupplyDriver, *, display: bool) -> _Result:
         slots = tuple(range(1, d.profile.memory_locations + 1))
@@ -270,6 +650,10 @@ class DeviceSession:
 
         def completed(r: RecalledSlot) -> None:
             self._remember_observation(r.number, r.state, "recall")
+            if self._protect:
+                self._observe(d, r.state, sampled=isinstance(r.state, DeviceState))
+                if self.snapshot.protection.trip_reason:
+                    raise ControlRejected("Refresh stopped: protection tripped.")
             info = d.read_memory_slot(r.number)
             with self._condition:
                 names = {item.number: item for item in self._snapshot.memory}
@@ -278,11 +662,19 @@ class DeviceSession:
 
         result = tuple(recall_slots(d, slots, confirm_unloaded=True,
                                     display=display, on_progress=self._progress,
-                                    on_slot=completed, before_slot=before_slot))
+                                    on_slot=completed, before_slot=before_slot, settings_only=self._protect))
         # Every recalled slot was verified OFF. Do not enable the output.
         self._publish(operation="Set voltage to zero", progress=None)
+        # Guard the final zero-voltage write against unexpected controls again,
+        # but read only controls before it; final verification is still strict.
+        before = d.read_recalled_settings() if self._protect else None
+        if before is not None:
+            self._observe(d, before, sampled=False)
+            if self.snapshot.protection.trip_reason:
+                raise ControlRejected("Refresh stopped: protection tripped.")
         state = d.set_setpoints(voltage=0.0, expected_output=False,
-                                expected_range=result[-1].state.output_range)
+                                expected_range=result[-1].state.output_range,
+                                verified_before=before)
         return _Result(value=result, state=state)
 
     def refresh_configurations(self, *, confirm_unloaded: bool = False,
@@ -292,12 +684,25 @@ class DeviceSession:
         return self._submit("Refresh configurations",
                             lambda d: self._scan_configurations(d, display=display))
 
+    def _identification_dwell(self, d):
+        if not self._protect:
+            sleep(1.0)
+            return
+        deadline = monotonic() + 1.0
+        while monotonic() < deadline:
+            state = self._observe(d, d.read_state())
+            self._publish(state=state, samples=self.snapshot.samples+1,
+                          full_state_timestamp=state.timestamp_utc)
+            if self.snapshot.protection.trip_reason or self._stop:
+                break
+            sleep(min(self._interval, max(0, deadline-monotonic())))
+
     def say_hello(self) -> Future[bool]:
         def run(d: PowerSupplyDriver) -> _Result:
             if not d.show_message("HELLO WORLD"):
                 raise ControlRejected("Instrument display is OFF; it was not enabled automatically.")
             try:
-                sleep(1.0)
+                self._identification_dwell(d)
             finally:
                 d.clear_message()
             return _Result(value=True, state=d.read_state())
@@ -309,7 +714,7 @@ class DeviceSession:
             try:
                 d.beep()
                 if shown:
-                    sleep(1.0)
+                    self._identification_dwell(d)
             finally:
                 if shown:
                     d.clear_message()
@@ -317,7 +722,7 @@ class DeviceSession:
         return self._submit("Say BEEP", run)
 
     def _finish_request(self, req: _Request, result: _Result | None,
-                        error: Exception | None) -> None:
+                        error: Exception | None, **diagnostics) -> None:
         with self._condition:
             self._running = False
             updates = dict(operation=None, progress=None)
@@ -326,10 +731,17 @@ class DeviceSession:
             if result is not None:
                 if result.state is not None:
                     updates["state"] = result.state
-                    updates["samples"] = self._snapshot.samples + 1
+                    updates["verification_pending"] = result.partial and result.await_measurements
+                    if result.partial and result.verify_after == "status":
+                        updates["full_state_timestamp"] = datetime.now(timezone.utc)
+                    if not result.partial:
+                        updates["full_state_timestamp"] = result.state.timestamp_utc
+                        updates["samples"] = self._snapshot.samples + 1
                 if result.memory is not None:
                     updates["memory"] = result.memory
             self._publish(**updates)
+            self._log("command_result", command=req.name, command_id=req.command_id,
+                      outcome="completed" if error is None else "rejected", error=str(error) if error else None, **diagnostics)
         # Completing a Future may invoke arbitrary callbacks; never hold locks.
         if error is None:
             req.future.set_result(result.value)
@@ -338,12 +750,31 @@ class DeviceSession:
 
     def _initialise(self, driver: PowerSupplyDriver) -> None:
         self._publish(operation="Read initial state")
-        state = acquire_state(driver, display=self._display, on_progress=self._progress)
+        # Fast preflight only for protected GUI sessions. Never animate a live output.
+        if self._protect:
+            if self._display:
+                output = driver._read_output()
+                condition = driver._read_condition()
+                mode, faults = driver.decode_condition(output, condition)
+                safe_to_animate = not (output or faults or mode == RegulationMode.UNKNOWN
+                                       or self.snapshot.protection.trip_reason)
+                state = acquire_state(driver, display=safe_to_animate, on_progress=self._progress)
+            else:
+                state = acquire_state(driver, display=False, on_progress=self._progress)
+        else:
+            state = acquire_state(driver, display=self._display, on_progress=self._progress)
+        self._log_state(state, full_state_timestamp=state.timestamp_utc, event="initial_observation")
+        if self._protect:
+            state = self._observe(driver, state)
         with self._condition:
             if self._stop:
                 return
         warning = None
-        if self._refresh_on_connect and not state.output_enabled:
+        if self._protect:
+            self._read_protection(driver)
+        protection = self.snapshot.protection
+        skip_scan = bool(protection is not None and protection.trip_reason)
+        if self._refresh_on_connect and not state.output_enabled and not skip_scan:
             self._publish(operation="Refresh configurations", progress=None)
             try:
                 result = self._scan_configurations(driver, display=self._display)
@@ -353,69 +784,189 @@ class DeviceSession:
                         return
                 raise
             state = result.state
+            if self._protect:
+                state = self._observe(driver, state)
+                self._read_protection(driver)
             slots = self.snapshot.memory
         else:
             # An ordinary connection is non-destructive. Never scan an already ON supply.
             self._publish(operation="Read memory names", progress=None)
-            slots = tuple(list_memory(driver, display=self._display, on_progress=self._progress))
+            slots = tuple(list_memory(driver, display=self._display and not (self._protect and (state.output_enabled or skip_scan)), on_progress=self._progress))
             if self._refresh_on_connect:
-                warning = "Auto-refresh skipped: output already ON. Switch OFF before refresh."
+                warning = ("Auto-refresh skipped: protection tripped. Disconnect load and confirm before manual refresh."
+                           if skip_scan else "Auto-refresh skipped: output already ON. Switch OFF before refresh.")
         with self._condition:
             if not self._stop:
                 self._publish(status=SessionStatus.READY, state=state, memory=slots,
-                              samples=1, operation=None, progress=None, error=warning)
+                              samples=1, operation=None, progress=None, error=warning, verification_pending=False,
+                              full_state_timestamp=state.timestamp_utc)
 
     def _process(self, driver: PowerSupplyDriver) -> None:
         next_poll = monotonic() + self._interval
+        next_full = monotonic() + FULL_POLL_SECONDS
         while True:
             with self._condition:
-                while not self._stop and self._request is None:
+                while not self._stop and self._request is None and not self._snapshot.verification_pending:
                     remaining = next_poll - monotonic()
                     if remaining <= 0:
                         break
                     self._condition.wait(remaining)
-                if self._stop:
+                if self._stop and not self._snapshot.verification_pending:
                     return
-                request, self._request = self._request, None
+                if self._snapshot.verification_pending and (self._request is None or self._request.name != "Output OFF"):
+                    request = None
+                else:
+                    request, self._request = self._request, None
                 if request is not None:
                     # This transition is atomic with respect to request_disconnect.
                     if not request.future.set_running_or_notify_cancel():
                         self._publish(operation=None, progress=None)
+                        self._log("command_result", command=request.name, command_id=request.command_id,
+                                  outcome="cancelled", error="Cancelled before execution.")
                         continue
                     self._running = True
+                    self._log("command_started", command=request.name, command_id=request.command_id)
+                    started = monotonic()
+                    q0, w0 = driver.query_count, driver.write_count
 
             if request is None:
-                # Poll without display messages or artificial timing delays.
-                # User commands submitted during this read run after it completes.
-                state = driver.read_state()
-                self._publish(state=state, samples=self.snapshot.samples + 1)
+                previous = self.snapshot.state
+                verifying = self.snapshot.verification_pending
+                verification_mode = self._expected_control[1] if verifying and self._expected_control else ""
+                short = (previous is not None and (
+                    (verifying and verification_mode in ("status", "output")) or
+                    (not verifying and self._poll_mode == PollingMode.FAST and monotonic() < next_full)))
+                def checkpoint():
+                    with self._condition:
+                        if self._request is not None and self._request.name == "Output OFF":
+                            raise _PollInterrupted()
+                driver.poll_checkpoint = checkpoint
+                observed = False
+                try:
+                    if self._protect and not verifying and previous is not None:
+                        control = driver.read_control_state(previous)
+                        # Detect sampled CC/hardware faults before extra measurement
+                        # or setpoint queries. The protection OFF path is not cancellable.
+                        driver.poll_checkpoint = None
+                        state = self._observe(driver, control, sampled=False)
+                        observed = True
+                        if state is not control:
+                            full = True  # shutdown took a fresh strict snapshot
+                        else:
+                            driver.poll_checkpoint = checkpoint
+                            full = not short or control.output_enabled != previous.output_enabled
+                            state = driver.read_monitor_sample(control, full=full)
+                    else:
+                        state = driver.read_fast_state(previous) if short else None
+                        full = state is None
+                        if full:
+                            state = driver.read_state()
+                except _PollInterrupted:
+                    continue
+                finally:
+                    driver.poll_checkpoint = None
+                unexpected = previous is not None and (
+                    state.output_enabled != previous.output_enabled or
+                    state.output_range != previous.output_range or
+                    state.voltage_setpoint != previous.voltage_setpoint or
+                    state.current_limit != previous.current_limit)
+                if unexpected and self._protect:
+                    self._protection_uncertain = True
+                if not observed:
+                    state = self._observe(driver, state)
+                if verifying and self._expected_control is not None:
+                    expected, mode = self._expected_control
+                    if not (self._protect and self.snapshot.protection.trip_reason):
+                        if state.output_enabled != expected.output_enabled:
+                            raise CommandVerificationError("Output changed during background verification.")
+                        if mode != "output":
+                            if state.output_range != expected.output_range:
+                                raise CommandVerificationError("Range changed during background verification.")
+                            driver._verify_setpoints(state, expected.voltage_setpoint, expected.current_limit)
+                    self._expected_control = None
+                if full:
+                    next_full = monotonic() + FULL_POLL_SECONDS
+                    self._publish(state=state, samples=self.snapshot.samples + 1,
+                                  full_state_timestamp=state.timestamp_utc, verification_pending=False)
+                else:
+                    self._publish(state=state, samples=self.snapshot.samples + 1, verification_pending=False)
             else:
                 try:
+                    if (self._protect and self.snapshot.protection.trip_reason and
+                            request.name in ("Output ON", "Range", "Save slot", "Recall slots", "Refresh configurations")):
+                        raise ControlRejected("TRIPPED: reset protection first.")
+                    prior_trip = self.snapshot.protection.trip_reason if self._protect else None
                     result = request.run(driver)
+                    if result.state is not None:
+                        original = result.state
+                        if not result.partial or result.await_measurements:
+                            result.state = self._observe(driver, original, sampled=not result.partial)
+                        if result.partial and result.state is not original:
+                            # Trip shutdown returned a fresh full acquisition.
+                            result.partial = False
+                            result.verify_after = False
+                        if isinstance(result.value, DeviceState):
+                            result.value = result.state
+                        if self._protect and request.name in ("Recall slots", "Refresh configurations"):
+                            self._read_protection(driver)
+                        if (self._protect and self.snapshot.protection.trip_reason and
+                                (request.name == "Output ON" or (request.name == "Setpoints" and not prior_trip))):
+                            raise ControlRejected(f"TRIPPED: {self.snapshot.protection.trip_reason}; output stopped.")
                 except ControlRejected as exc:
                     # A guard rejected a command; refresh actual state before exposing
                     # controls again. If refresh fails, transition to a fatal error.
                     try:
-                        state = driver.read_state()
+                        previous = self.snapshot.state
+                        state = self._observe(driver, driver.read_state())
+                        if self._protect and previous is not None and (
+                                state.output_enabled != previous.output_enabled or
+                                state.output_range != previous.output_range or
+                                state.voltage_setpoint != previous.voltage_setpoint or
+                                state.current_limit != previous.current_limit):
+                            self._protection_uncertain = True
+                        if self._protect and request.name in (
+                                "Recall slots", "Refresh configurations", "Set hardware protection", "Reset trip"):
+                            self._read_protection(driver)
                     except Exception as refresh_error:
                         self._fatal_request(request, refresh_error)
                         raise
-                    self._finish_request(request, self._state_result(state), exc)
+                    self._expected_control = None
+                    self._finish_request(request, self._state_result(state), exc,
+                                         duration_ms=(monotonic()-started)*1000,
+                                         queue_ms=(started-request.submitted_at)*1000,
+                                         scpi_queries=driver.query_count-q0, scpi_writes=driver.write_count-w0)
+                    next_full = monotonic() + FULL_POLL_SECONDS
                 except Exception as exc:
                     self._fatal_request(request, exc)
                     raise
                 else:
-                    self._finish_request(request, result, None)
+                    self._expected_control = (result.state, result.verify_after) if result.verify_after else None
+                    self._finish_request(request, result, None,
+                                         duration_ms=(monotonic()-started)*1000,
+                                         queue_ms=(started-request.submitted_at)*1000,
+                                         scpi_queries=driver.query_count-q0, scpi_writes=driver.write_count-w0)
+                    if result.verify_after == "status":
+                        next_full = monotonic() + FULL_POLL_SECONDS
+                    if (result.partial and result.await_measurements) or result.refresh_now:
+                        next_poll = monotonic()
+                        continue
+                    if result.state is not None and not result.partial:
+                        next_full = monotonic() + FULL_POLL_SECONDS
             # No catch-up burst / overlapping polling when an operation takes longer.
             next_poll = monotonic() + self._interval
 
     def _fatal_request(self, request: _Request, exc: Exception) -> None:
         # Block new work before notifying the failing Future.
         with self._condition:
+            if self._protect and self._snapshot.protection.trip_reason is None:
+                self._failure_event = self.recording.add_event(datetime.now(timezone.utc).timestamp(),
+                                                               "COMMUNICATION / VERIFICATION FAILURE")
             self._stop = True
             self._running = False
             self._publish(status=SessionStatus.DISCONNECTING, state=None, operation=None,
-                          progress=None, error=str(exc))
+                          progress=None, verification_pending=False, error=str(exc))
+            self._log("command_result", command=request.name, command_id=request.command_id,
+                      outcome="failed", error=str(exc))
         request.future.set_exception(exc)
 
     def _worker(self) -> None:
@@ -432,9 +983,30 @@ class DeviceSession:
                         return
                 try:
                     driver = create_driver(transport, device.profile)
+                    driver.monitor_protection = self._protect
                     self._initialise(driver)
                     self._process(driver)
                 except Exception as exc:
+                    if self._protect:
+                        p = self.snapshot.protection
+                        if p.trip_reason is None:
+                            if self._failure_event is None:
+                                self._failure_event = self.recording.add_event(
+                                    datetime.now(timezone.utc).timestamp(), "COMMUNICATION / VERIFICATION FAILURE")
+                            self._update_protection(trip_reason="COMMUNICATION / VERIFICATION FAILURE", off_verified=False)
+                        # Best-effort only; response timeout or broken link may
+                        # prevent this from working. Do not imply physical OFF.
+                        event_id = self._active_trip_event if p.trip_reason else self._failure_event
+                        try:
+                            driver.set_output(False)
+                        except Exception:
+                            self.recording.confirm_event(event_id, off_verified=False)
+                            self._update_protection(off_verified=False)
+                            self._log("protection_shutdown", output_off_verified=False)
+                        else:
+                            self.recording.confirm_event(event_id, off_verified=True)
+                            self._update_protection(off_verified=True)
+                            self._log("protection_shutdown", output_off_verified=True)
                     with self._condition:
                         self._stop = True
                         self._publish(status=SessionStatus.DISCONNECTING, state=None,
@@ -451,9 +1023,12 @@ class DeviceSession:
                 self._running = False
                 self._publish(status=SessionStatus.ERROR if error else SessionStatus.DISCONNECTED,
                               state=None, operation=None, progress=None, error=error)
-            if pending is not None and pending.future.set_running_or_notify_cancel():
-                pending.future.set_exception(SessionUnavailable(
-                    error or "Session closed before command execution."))
+            if pending is not None:
+                self._log("command_result", command=pending.name, command_id=pending.command_id,
+                          outcome="cancelled", error=error or "Session closed before command execution.")
+                if pending.future.set_running_or_notify_cancel():
+                    pending.future.set_exception(SessionUnavailable(
+                        error or "Session closed before command execution."))
 
 
 class DeviceManager:
@@ -461,21 +1036,48 @@ class DeviceManager:
 
     def __init__(self, *, registry: DeviceRegistry | None = None,
                  transport_factory: Callable[[SerialSettings], Transport] = SerialTransport,
-                 poll_interval: float = 1.0):
-        if not isfinite(poll_interval) or poll_interval < 0.1:
-            raise ValueError("Poll interval must be finite and at least 0.1 s.")
+                 poll_interval: float = 1.0, poll_mode: PollingMode = PollingMode.SLOW):
         self._registry = registry or DeviceRegistry()
         self._transport_factory = transport_factory
-        self._interval = poll_interval
+        self._poll_mode = PollingMode(poll_mode)
+        self._interval = validate_poll_interval(poll_interval, self._poll_mode)
         self._lock = RLock()
         self._sessions: dict[str, DeviceSession] = {}
         self._closed = False
+        self.activity_log = ActivityLog()
+
+    def start_log(self, path, *, demo=False):
+        self.activity_log.start(path, demo=demo)
+        self._log_session_contexts()
+
+    def start_daily_log(self, directory, *, demo=False, events_only=True):
+        self.activity_log.start_daily(directory, demo=demo, events_only=events_only)
+        self._log_session_contexts()
+
+    def _log_session_contexts(self):
+        with self._lock:
+            sessions = tuple(self._sessions.values())
+        for session in sessions:
+            if session.alive:
+                session._log_context()
+
+    @property
+    def poll_interval(self) -> float:
+        return self._interval
+
+    @property
+    def poll_mode(self) -> PollingMode:
+        return self._poll_mode
 
     def connect(self, settings: SerialSettings, *, allow_remote: bool = False,
-                display: bool = True, refresh_on_connect: bool = False) -> DeviceSession:
+                display: bool = True, refresh_on_connect: bool = False,
+                poll_interval: float | None = None,
+                poll_mode: PollingMode | None = None, protect: bool = False) -> DeviceSession:
         if allow_remote is not True:
             raise ControlRejected("Connection requires permission to switch REMOTE/LOCAL mode.")
         port = canonical_port(settings.port)
+        mode = self._poll_mode if poll_mode is None else PollingMode(poll_mode)
+        interval = validate_poll_interval(self._interval if poll_interval is None else poll_interval, mode)
         with self._lock:
             if self._closed:
                 raise SessionUnavailable("Device manager is closed.")
@@ -483,8 +1085,10 @@ class DeviceManager:
             if previous is not None and previous.alive:
                 raise SessionUnavailable(f"{port}: a session already owns this port.")
             session = DeviceSession(replace(settings, port=port), self._registry,
-                                    self._transport_factory, poll_interval=self._interval,
-                                    display=display, refresh_on_connect=refresh_on_connect)
+                                    self._transport_factory, poll_interval=interval, poll_mode=mode,
+                                    display=display, refresh_on_connect=refresh_on_connect,
+                                    activity_log=self.activity_log, protect=protect,
+                                    previous_protection=previous.snapshot.protection if previous is not None else None)
             self._sessions[port] = session
             session._start()
             return session
@@ -526,4 +1130,9 @@ class DeviceManager:
         for session in sessions:
             remaining = None if deadline is None else max(0.0, deadline - monotonic())
             session.join(remaining)
-        return tuple(s.settings.port for s in sessions if s.alive)
+        remaining_ports = tuple(s.settings.port for s in sessions if s.alive)
+        if not remaining_ports:
+            self.activity_log.stop()
+            remaining = None if deadline is None else max(0.0, deadline - monotonic())
+            self.activity_log.join(remaining)
+        return remaining_ports

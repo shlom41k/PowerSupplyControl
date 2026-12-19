@@ -3,23 +3,33 @@ from concurrent.futures import Future
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from math import isfinite
+from pathlib import Path
+import sys
 
 from PySide6.QtCore import QSize, Qt, QTimer
 from PySide6.QtWidgets import (
-    QBoxLayout, QCheckBox, QComboBox, QDialog, QDialogButtonBox, QDoubleSpinBox, QFormLayout,
+    QBoxLayout, QButtonGroup, QRadioButton, QCheckBox, QComboBox, QDialog, QDialogButtonBox, QDoubleSpinBox, QFormLayout,
     QFrame, QGridLayout, QHBoxLayout, QLabel, QLineEdit, QListWidget, QListWidgetItem,
-    QMainWindow, QMessageBox, QProgressBar, QPushButton, QScrollArea, QSizePolicy,
-    QStackedWidget, QVBoxLayout, QWidget,
+    QApplication, QMainWindow, QMessageBox, QProgressBar, QPushButton, QScrollArea, QSizePolicy,
+    QStackedWidget, QVBoxLayout, QWidget, QToolButton, QSpinBox,
 )
 
 from ..drivers.base import OutputRange, RegulationMode
-from ..sessions import DeviceManager, SessionSnapshot, SessionStatus, canonical_port
+from ..protection import HardwareProtection
+from ..sessions import (DeviceManager, SessionSnapshot, SessionStatus, PollingMode,
+                        FAST_DELAYS_MS, SLOW_DELAYS_MS, canonical_port)
 from ..transport.serial_transport import SerialSettings, list_ports
 from .plot import GraphPanel, ArchiveDialog
-from .theme import set_property
-from .widgets import (CONFIG_ROLE, DEVICE_ROLE, ConfigurationCombo, DeviceCardDelegate,
-                      ElidedLabel, PowerButton)
+from .theme import set_property, apply_theme, current_theme
+from .widgets import (CONFIG_ROLE, DEVICE_ROLE, TRIP_ROLE, ConfigurationCombo, DeviceCardDelegate,
+                      ElidedLabel, MetricLabel, OutputIndicator, PowerButton, compact_button, action_icon)
 
+
+
+def default_log_directory():
+    """Sibling of the installed EXE; in source mode, the project root, not cwd."""
+    root = Path(sys.executable).resolve().parent if getattr(sys, "frozen", False) else Path(__file__).resolve().parents[3]
+    return root / "logs"
 
 def label(text="", name=None, wrap=False):
     result = QLabel(text)
@@ -36,7 +46,7 @@ def button(text, callback=None, name=None):
         result.setObjectName(name)
     if callback:
         result.clicked.connect(callback)
-    return result
+    return compact_button(result)
 
 
 def card():
@@ -66,11 +76,10 @@ class Pending:
 
 
 class SettingsDialog(QDialog):
-    def __init__(self, settings: SerialSettings, animate: bool, parent):
+    def __init__(self, settings: SerialSettings, animate: bool, parent, *,
+                 poll_mode=PollingMode.SLOW, poll_interval=1.0):
         super().__init__(parent)
         self.setWindowTitle("Connection settings")
-        self.resize(690, 245)
-        self.setMinimumWidth(650)
         form = QFormLayout(self)
         form.addRow(label("Settings apply to new connections only.", "muted", True))
         self.baud = QComboBox()
@@ -85,6 +94,16 @@ class SettingsDialog(QDialog):
         self.timeout.setDecimals(1)
         self.timeout.setSuffix(" s")
         self.timeout.setValue(settings.timeout)
+        self.poll_mode = QComboBox()
+        self.poll_mode.addItem("Slow", PollingMode.SLOW)
+        self.poll_mode.addItem("Fast", PollingMode.FAST)
+        self.poll_mode.setCurrentIndex(self.poll_mode.findData(poll_mode))
+        self.poll_delay = QComboBox()
+        self._fill_delays(round(poll_interval*1000), allow_custom=True)
+        self.poll_mode.currentIndexChanged.connect(self._poll_mode_changed)
+        self.poll_delay.setToolTip("Wait after each completed acquisition or command. Actual sample period also includes serial I/O.")
+        self.poll_mode.setToolTip("Slow: full state every cycle. Fast: U/I/output/condition every cycle, full state periodically. "
+                                  "Commands always use full verification.")
         self.dtr = QCheckBox("DTR/DSR flow control")
         self.dtr.setChecked(settings.dsrdtr)
         self.animate = QCheckBox("Show READING / LOADING on instrument display")
@@ -92,23 +111,43 @@ class SettingsDialog(QDialog):
         form.addRow("Baud rate", self.baud)
         form.addRow("Framing", self.parity)
         form.addRow("Response timeout", self.timeout)
+        form.addRow("Polling mode", self.poll_mode)
+        form.addRow("Polling delay", self.poll_delay)
         form.addRow(self.dtr)
         actions = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
         actions.accepted.connect(self.accept)
         actions.rejected.connect(self.reject)
         footer = QHBoxLayout()
-        footer.setSpacing(12)
+        footer.setSpacing(6)
         footer.addWidget(self.animate, alignment=Qt.AlignmentFlag.AlignVCenter)
         footer.addStretch()
         footer.addWidget(actions, alignment=Qt.AlignmentFlag.AlignVCenter)
         form.addRow(footer)
+        self.adjustSize()
+        self.resize(max(450, self.minimumSizeHint().width()), self.sizeHint().height())
+
+    def _fill_delays(self, selected_ms, *, allow_custom=False):
+        available = list(FAST_DELAYS_MS if self.poll_mode.currentData() == PollingMode.FAST else SLOW_DELAYS_MS)
+        if allow_custom and selected_ms not in available:
+            available = sorted(set(available + [selected_ms]))
+        self.poll_delay.clear()
+        for delay in available:
+            self.poll_delay.addItem(f"{delay} ms", delay)
+        if selected_ms not in available:
+            selected_ms = 250 if self.poll_mode.currentData() == PollingMode.FAST else 1000
+        self.poll_delay.setCurrentIndex(self.poll_delay.findData(selected_ms))
+
+    def _poll_mode_changed(self, *_):
+        # Intentional defaults for each new mode; delay can then be customized.
+        self._fill_delays(250 if self.poll_mode.currentData() == PollingMode.FAST else 1000)
 
     def values(self):
         parity = self.parity.currentData()
-        return SerialSettings("PLACEHOLDER", baudrate=int(self.baud.currentText()),
+        return (SerialSettings("PLACEHOLDER", baudrate=int(self.baud.currentText()),
                               bytesize=8 if parity == "N" else 7, parity=parity,
                               timeout=self.timeout.value(), write_timeout=self.timeout.value(),
-                              dsrdtr=self.dtr.isChecked()), self.animate.isChecked()
+                              dsrdtr=self.dtr.isChecked()), self.animate.isChecked(),
+                              PollingMode(self.poll_mode.currentData()), self.poll_delay.currentData()/1000)
 
 
 class ConnectionCard(QFrame):
@@ -165,21 +204,35 @@ class MainWindow(QMainWindow):
     """An asynchronous GUI; all Qt widget changes happen on the main thread."""
 
     MAX_AGE_SECONDS = 10.0
+    DEFAULT_WIDTH = 980
+    DEFAULT_HEIGHT = 700
 
     def __init__(self, manager: DeviceManager | None = None, port_provider=list_ports,
-                 *, demo=False, parent=None):
+                 *, demo=False, parent=None, theme_settings=None, log_directory=None):
         super().__init__(parent)
         self.manager = manager or DeviceManager()
         self.port_provider = port_provider
         self.demo = demo
+        self.theme_settings = theme_settings
+        self.log_directory = Path(log_directory).absolute() if log_directory is not None else default_log_directory()
+        self._logging_requested = (theme_settings.value("log_to_file", True, type=bool)
+                                   if theme_settings is not None else True)
+        self._log_events_only = (theme_settings.value("events_only", True, type=bool)
+                                 if theme_settings is not None else True)
         self.settings = SerialSettings("PLACEHOLDER")
         self.animate = True
+        self.poll_mode = self.manager.poll_mode
+        self.poll_interval = self.manager.poll_interval
         self._port_cache = ()
         self._port_error = None
         self._device_ports = ()
         self._selected = None
         self._selected_session = None
         self._draft_dirty = False
+        self._protection_dirty = False
+        self._auto_threshold_preferences = {}
+        self._cc_dirty = False
+        self._last_trip = {}
         self._memory_key = None
         self._archives = {}
         self._archive_dialog = None
@@ -191,7 +244,10 @@ class MainWindow(QMainWindow):
         self._unloaded_sessions = set()
         self._closing = False
         self._shutdown_complete = False
+        self._last_log_status = None
         self._build()
+        if self._logging_requested:
+            self._start_daily_log()
         self.refresh_ports()
         self.timer = QTimer(self)
         self.timer.setInterval(75)
@@ -205,8 +261,10 @@ class MainWindow(QMainWindow):
 
     def _build(self):
         self.setWindowTitle("PowerSupplyControl" + (" — DEMO" if self.demo else ""))
-        self.resize(1220, 890)
-        self.setMinimumSize(910, 600)
+        screen = self.screen().availableGeometry()
+        self.resize(min(self.DEFAULT_WIDTH, screen.width()-20),
+                    min(self.DEFAULT_HEIGHT, screen.height()-55))
+        self.setMinimumSize(850, 560)
         root = QWidget()
         root.setObjectName("root")
         self.setCentralWidget(root)
@@ -221,14 +279,24 @@ class MainWindow(QMainWindow):
         title_row = QHBoxLayout()
         title_row.addWidget(label("Power Supply Control", "appTitle"))
         if self.demo:
-            title_row.addWidget(label("DEMO · simulated instruments only", "warning"))
+            demo_label = label("DEMO", "warning")
+            demo_label.setToolTip("Simulated instruments only")
+            title_row.addWidget(demo_label)
+        title_row.addSpacing(24)
+        self.archives_button = button("Offline recordings", self.open_archives)
+        self.archives_button.setAccessibleDescription("Review disconnected recordings or open a measurement CSV.")
+        title_row.addWidget(self.archives_button)
         title_row.addStretch()
         self.auto_refresh = QCheckBox("Auto-refresh on connect")
         self.auto_refresh.setChecked(True)
-        self.auto_refresh.setToolTip("Enabled by default. Before each Connect, verify that the selected instrument "
+        self.auto_refresh.setToolTip("Enabled by default. Skipped when output is ON or protection is tripped. Before each Connect, verify that the selected instrument "
                                      "has NO load or external relay/trigger wiring. Recall may briefly energize its output. "
                                      "After successful scan: 0 V, output OFF. Uncheck to connect without recalls.")
         title_row.addWidget(self.auto_refresh)
+        self.auto_refresh_warning = label("⚠", "warning")
+        self.auto_refresh_warning.setToolTip(self.auto_refresh.toolTip())
+        title_row.addWidget(self.auto_refresh_warning)
+        self.auto_refresh.toggled.connect(self.auto_refresh_warning.setVisible)
         title_row.addSpacing(12)
         self.connection_count = label("0 devices connected", "muted")
         title_row.addWidget(self.connection_count)
@@ -237,12 +305,12 @@ class MainWindow(QMainWindow):
         actions.addWidget(label("COM port", "muted"))
         self.ports = QComboBox()
         self.ports.setObjectName("portSelector")
-        self.ports.setMinimumWidth(180)
+        self.ports.setMinimumWidth(170)
+        self.ports.setMaximumWidth(475)
         self.ports.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
         self.ports.setMinimumContentsLength(16)
         self.ports.currentIndexChanged.connect(self._update_connect_button)
         self.connect_button = button("Connect", self.connect_selected, "primary")
-        self.connect_button.setToolTip("Connect to the selected instrument and switch it to REMOTE.")
         self.refresh_button = button("Refresh", self.refresh_ports)
         self.disconnect_button = button("Disconnect", self.disconnect_selected)
         self.settings_button = button("Settings", self.open_settings)
@@ -252,14 +320,22 @@ class MainWindow(QMainWindow):
         actions.addSpacing(18)
         actions.addWidget(self.connect_button)
         actions.addWidget(self.disconnect_button)
-        actions.addSpacing(10)
-        self.auto_refresh_warning = label(
-            "Disconnect load & control wiring.\nRecall may energize output.",
-            "warning", True)
-        self.auto_refresh_warning.setMinimumWidth(205)
-        self.auto_refresh_warning.setMaximumWidth(310)
-        actions.addWidget(self.auto_refresh_warning, 1)
-        self.auto_refresh.toggled.connect(self.auto_refresh_warning.setVisible)
+        actions.addStretch()
+        self.appearance = QWidget()
+        appearance_row = QHBoxLayout(self.appearance)
+        appearance_row.setContentsMargins(0, 0, 0, 0)
+        appearance_row.setSpacing(7)
+        appearance_row.addWidget(label("Theme", "muted"))
+        self.theme_group = QButtonGroup(self.appearance)
+        self.theme_buttons = {}
+        for mode, title in (("light", "Light"), ("dark", "Dark")):
+            radio = QRadioButton(title)
+            self.theme_group.addButton(radio)
+            self.theme_buttons[mode] = radio
+            radio.setChecked(mode == current_theme())
+            radio.toggled.connect(lambda checked, m=mode: self._change_theme(m) if checked else None)
+            appearance_row.addWidget(radio)
+        actions.addWidget(self.appearance)
         top.addLayout(actions)
         overall.addWidget(toolbar)
 
@@ -267,9 +343,9 @@ class MainWindow(QMainWindow):
         middle.setSpacing(0)
         sidebar = QFrame()
         sidebar.setObjectName("sidebar")
-        sidebar.setFixedWidth(265)
+        sidebar.setFixedWidth(230)
         side = QVBoxLayout(sidebar)
-        side.setContentsMargins(12, 14, 12, 12)
+        side.setContentsMargins(8, 14, 8, 12)
         side.setSpacing(8)
         side.addWidget(label("DEVICES", "muted"))
         self.devices = QListWidget()
@@ -281,16 +357,11 @@ class MainWindow(QMainWindow):
         side.addWidget(self.devices)
         self.empty_devices = label("Connect an instrument using the COM port above.", "muted", True)
         side.addWidget(self.empty_devices)
-        self.archives_button = button("Offline recordings", self.open_archives)
-        self.archives_button.setToolTip("Review and export graph recordings from disconnected devices.")
-        self.archives_button.hide()
-        side.addWidget(self.archives_button)
         self.tasks_label = label("CONNECTION STATUS", "muted")
         task_heading = QHBoxLayout()
         task_heading.addWidget(self.tasks_label)
         task_heading.addStretch()
         self.clear_errors = button("Clear", self.clear_connection_errors)
-        self.clear_errors.setToolTip("Dismiss completed connection errors; active connections are not affected.")
         task_heading.addWidget(self.clear_errors)
         side.addLayout(task_heading)
         task_scroll = QScrollArea()
@@ -306,6 +377,21 @@ class MainWindow(QMainWindow):
         task_scroll.setWidget(task_body)
         self.task_scroll = task_scroll
         side.addWidget(task_scroll, 1)
+        self.log_checkbox = QCheckBox("Log to file")
+        self.log_checkbox.setChecked(self._logging_requested)
+        self.log_checkbox.toggled.connect(self._toggle_log)
+        self.events_only_checkbox = QCheckBox("Events only")
+        self.events_only_checkbox.setChecked(self._log_events_only)
+        self.events_only_checkbox.toggled.connect(self._toggle_events_only)
+        log_options = QHBoxLayout()
+        log_options.setSpacing(10)
+        log_options.addWidget(self.log_checkbox)
+        log_options.addWidget(self.events_only_checkbox)
+        log_options.addStretch()
+        side.addLayout(log_options)
+        self.log_state = label("", "muted", True)
+        self.log_state.hide()
+        side.addWidget(self.log_state)
         side.addWidget(label("Disconnect returns the instrument to LOCAL. It does not turn off its output.", "muted", True))
         middle.addWidget(sidebar)
 
@@ -327,7 +413,7 @@ class MainWindow(QMainWindow):
         panel_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         panel = QWidget()
         self.detail_layout = QVBoxLayout(panel)
-        self.detail_layout.setContentsMargins(16, 15, 16, 16)
+        self.detail_layout.setContentsMargins(10, 15, 10, 16)
         self.detail_layout.setSpacing(10)
         self._build_detail()
         panel_scroll.setWidget(panel)
@@ -342,124 +428,152 @@ class MainWindow(QMainWindow):
     def _build_detail(self):
         body = self.detail_layout
         header = QHBoxLayout()
-        header.setSpacing(8)
+        header.setSpacing(6)
         self.model_label = label("", "deviceTitle")
         self.metadata = ElidedLabel()
+        self.firmware_label = ElidedLabel()
         header.addWidget(self.model_label, 0, Qt.AlignmentFlag.AlignVCenter)
-        header.addSpacing(8)  # 8 px layout spacing + 8 px = at least 16 px.
-        header.addWidget(self.metadata, 1, Qt.AlignmentFlag.AlignVCenter)
+        divider = QFrame()
+        divider.setObjectName("deviceDivider")
+        divider.setFixedWidth(1)
+        header.addWidget(divider)
+        information = QVBoxLayout()
+        information.setContentsMargins(2, 0, 0, 0)
+        information.setSpacing(2)
+        information.addWidget(self.metadata)
+        information.addWidget(self.firmware_label)
+        header.addLayout(information, 1)
         self.hello = button("Say Hello", self.say_hello)
         self.beep = button("Say BEEP", self.say_beep)
         header.addWidget(self.hello, 0, Qt.AlignmentFlag.AlignVCenter)
         header.addWidget(self.beep, 0, Qt.AlignmentFlag.AlignVCenter)
-        self.output_badge = label("OUTPUT —", "statusPill")
+        self.output_badge = OutputIndicator()
         header.addWidget(self.output_badge, 0, Qt.AlignmentFlag.AlignVCenter)
         body.addLayout(header)
         self.faults = label("", "warning", True)
         self.faults.hide()
         body.addWidget(self.faults)
 
-        controls = QBoxLayout(QBoxLayout.Direction.LeftToRight)
+        controls = QBoxLayout(QBoxLayout.Direction.TopToBottom)
         self.controls_layout = controls
-        controls.setSpacing(9)
+        controls.setSpacing(5)
         output, out = card()
-        out.addWidget(label("Output settings", "section"))
+        self.output_card = output
+        out.setContentsMargins(5, 10, 5, 10)
+        out.setSpacing(5)
         out_row = QHBoxLayout()
-        out_row.setSpacing(9)
+        out_row.setSpacing(4)
         left = QVBoxLayout()
         left.setSpacing(7)
-        range_row = QHBoxLayout()
-        range_row.addWidget(label("Range", "muted"))
+        heading = QGridLayout()
+        heading.setHorizontalSpacing(4)
+        heading.setVerticalSpacing(4)
+        heading.addWidget(label("Output settings", "section"), 0, 0)
         self.low = button("LOW", lambda: self.change_range(OutputRange.LOW))
         self.high = button("HIGH", lambda: self.change_range(OutputRange.HIGH))
-        range_row.addWidget(self.low)
-        range_row.addWidget(self.high)
+        heading.addWidget(self.low, 0, 1)
+        heading.addWidget(self.high, 0, 2)
+        heading.addWidget(label("Range", "muted"), 0, 3)
+        self.applied = label("Applied: —", "muted", True)
+        self.applied.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        heading.addWidget(self.applied, 1, 0)
         self.limits = label("—", "muted")
-        range_row.addWidget(self.limits)
-        range_row.addStretch()
-        left.addLayout(range_row)
+        self.limits.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        # Reserve the width of the longest supported range summary, even while busy.
+        self.limits.setMinimumWidth(self.limits.fontMetrics().horizontalAdvance("≤ 60 V / 2.2 A") + 2)
+        heading.addWidget(self.limits, 1, 1, 1, 2)
+        heading.setColumnStretch(0, 1)
+        left.addLayout(heading)
         fields = QGridLayout()
-        fields.setHorizontalSpacing(8)
+        fields.setHorizontalSpacing(4)
         fields.setVerticalSpacing(4)
         fields.addWidget(label("Voltage, V", "muted"), 0, 0)
         fields.addWidget(label("Current limit, A", "muted"), 0, 1)
         self.voltage = QLineEdit()
         self.voltage.setObjectName("voltageInput")
         self.voltage.setMaxLength(20)
-        self.voltage.setFixedWidth(128)
+        self.voltage.setFixedWidth(86)
         self.current = QLineEdit()
         self.current.setObjectName("currentInput")
         self.current.setMaxLength(20)
-        self.current.setFixedWidth(143)
+        self.current.setFixedWidth(86)
         for edit in (self.voltage, self.current):
             edit.textEdited.connect(self._mark_dirty)
         fields.addWidget(self.voltage, 1, 0)
         fields.addWidget(self.current, 1, 1)
         self.apply = button("Set", self.apply_setpoints, "primary")
-        self.apply.setToolTip("Write and verify the displayed setpoints, even if they have not changed.")
-        self.apply.setFixedWidth(100)
+        self.apply.setFixedWidth(52)
         fields.addWidget(self.apply, 1, 2)
-        fields.setColumnStretch(3, 1)
+        self.get = button("Get", self.get_setpoints, "primary")
+        self.get.setFixedWidth(46)
+        fields.addWidget(self.get, 1, 3)
+        fields.setColumnStretch(4, 1)
         left.addLayout(fields)
-        self.applied = label("Applied: —", "muted", True)
-        left.addWidget(self.applied)
         out_row.addLayout(left, 1)
         self._displayed_output_action = None
         self.power_button = PowerButton(self.toggle_output)
-        self.power_button.setToolTip("Enable or disable the selected output after verified state. Not an emergency stop.")
         out_row.addWidget(self.power_button, 0, Qt.AlignmentFlag.AlignVCenter)
         out.addLayout(out_row)
         controls.addWidget(output, 3)
 
         memory, mem = card()
+        self.memory_card = memory
+        mem.setContentsMargins(7, 10, 7, 10)
+        mem.setSpacing(5)
         mem.addWidget(label("Saved configurations", "section"))
         self.memory_slot = ConfigurationCombo()
         self.memory_slot.setObjectName("memorySlot")
         self.memory_slot.currentIndexChanged.connect(self._update_controls)
         mem.addWidget(self.memory_slot)
-        self.memory_hint = label("Last observed values only · Unknown until saved or read.", "muted", True)
-        mem.addWidget(self.memory_hint)
         mem_actions = QHBoxLayout()
         mem_actions.setSpacing(6)
         self.save = button("Save", self.save_slot)
         self.recall = button("Recall", self.recall_slot)
-        self.read_memory = button("Refresh configurations", self.refresh_memory)
-        self.save.setFixedWidth(60)
-        self.recall.setFixedWidth(68)
+        self.read_memory = button("Refresh", self.refresh_memory)
+        self._update_action_icons()
         mem_actions.addWidget(self.save)
         mem_actions.addWidget(self.recall)
-        mem_actions.addSpacing(12)
+        mem_actions.addSpacing(8)
         mem_actions.addStretch()
         mem_actions.addWidget(self.read_memory)
         mem.addLayout(mem_actions)
-        self.unloaded = QCheckBox("Load and relay/trigger wiring disconnected")
-        self.unloaded.setToolTip("Required for recalls. Uncheck before connecting a load or external wiring.")
+        self.unloaded = QCheckBox("Load && control wiring disconnected")
+        self.unloaded.setStyleSheet("spacing: 5px;")
+        warning = "Recall can briefly energize the output. Disconnect load and relay/trigger wiring before recalls or scanning memory."
+        self.unloaded.setToolTip(warning + " Uncheck before connecting a load or external wiring.")
         self.unloaded.toggled.connect(self._unloaded_changed)
-        mem.addWidget(self.unloaded)
-        self.memory_note = label("Recall can briefly energize the output.", "warning", True)
-        mem.addWidget(self.memory_note)
+        unloaded_row = self.unloaded_row = QHBoxLayout()
+        unloaded_row.setSpacing(2)
+        unloaded_row.addWidget(self.unloaded)
+        recall_warning = label("⚠", "warning")
+        recall_warning.setToolTip(warning)
+        unloaded_row.addWidget(recall_warning)
+        unloaded_row.addStretch()
+        mem.addLayout(unloaded_row)
         mem.addStretch()
         controls.addWidget(memory, 2)
         body.addLayout(controls)
 
         grid = QGridLayout()
-        grid.setSpacing(9)
+        grid.setSpacing(5)
         self.metrics = {}
         for i, (key, title, kind) in enumerate((
             ("voltage", "MEASURED VOLTAGE", "voltage"), ("current", "MEASURED CURRENT", "current"),
             ("power", "CALCULATED POWER", "power"), ("mode", "REGULATION MODE", "mode"),
         )):
             frame, layout = card()
+            layout.setContentsMargins(10, 5, 10, 5)
+            layout.setSpacing(2)
             layout.addWidget(label(title, "metricLabel", True))
-            value = label("—", "metricValue")
+            value = MetricLabel("—")
             value.setProperty("kind", kind)
-            value.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
             layout.addWidget(value)
-            frame.setMinimumHeight(78)
+            frame.setMinimumHeight(56)
             grid.addWidget(frame, 0, i)
-            grid.setColumnStretch(i, 1)
+            grid.setColumnStretch(i, 5 if key == "mode" else 6)
             self.metrics[key] = value
         body.addLayout(grid)
+        self._build_protection(body)
         operation, op = card()
         self.op_label = label("", "muted")
         self.op_progress = QProgressBar()
@@ -470,19 +584,315 @@ class MainWindow(QMainWindow):
         operation.hide()
         body.addWidget(operation)
 
-        plot_card, plots = card()
-        plot_header = QHBoxLayout()
-        plot_header.addWidget(label("Graphs", "section"))
-        plot_header.addStretch()
-        plot_header.addWidget(label("PC local time", "muted"))
-        plots.addLayout(plot_header)
+        self.plot_card, plots = card()
         self.plot = GraphPanel(notify=self._notify)
         plots.addWidget(self.plot, 1)
-        self.sample_status = label("Waiting for live measurements", "muted")
-        plots.addWidget(self.sample_status)
-        body.addWidget(plot_card, 1)
+        self.sample_status = label("Waiting for live measurements", "muted", True)
+        self.plot.content_layout.addWidget(self.sample_status)
+        body.addWidget(self.plot_card, 1)
+        body.addStretch(0)
+        self.plot.collapseChanged.connect(self._graph_collapsed)
+        if self.theme_settings is not None:
+            self.plot.set_collapsed(self.theme_settings.value("graphs_collapsed", False, type=bool))
+
+    def _build_protection(self, body):
+        self.protection_card, layout = card()
+        layout.setContentsMargins(8, 5, 8, 5)
+        header = QHBoxLayout()
+        header.setSpacing(5)
+        self.protection_toggle = QToolButton()
+        self.protection_toggle.setObjectName("graphToggle")
+        self.protection_toggle.setText("Protection")
+        self.protection_toggle.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
+        self.protection_toggle.clicked.connect(lambda: self._collapse_protection(not self.protection_content.isHidden()))
+        header.addWidget(self.protection_toggle)
+        self.protection_summary = ElidedLabel()
+        header.addWidget(self.protection_summary, 1)
+        self.protection_badges = {}
+        for key in ("ovp", "ocp", "cc", "trip"):
+            badge = QLabel()
+            badge.setObjectName("protectionBadge")
+            badge.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            self.protection_badges[key] = badge
+            header.addWidget(badge)
+        self.protection_badges["trip"].hide()
+        self.reset_trip_button = button("Reset trip", self.reset_trip)
+        self.reset_trip_button.hide()
+        header.addWidget(self.reset_trip_button)
+        layout.addLayout(header)
+        self.protection_content = QWidget()
+        grid = QGridLayout(self.protection_content)
+        grid.setContentsMargins(2, 0, 2, 0)
+        grid.setHorizontalSpacing(6)
+        grid.setVerticalSpacing(3)
+        grid.addWidget(label("Hardware protection", "section"), 0, 0, 1, 2)
+        self.auto_thresholds = QCheckBox("Auto thresholds")
+        self.auto_thresholds.setToolTip("Output Set calculates proposed thresholds only. Protection Set writes them to the instrument. "
+                                        "This is not an independent maximum voltage/current for the load.")
+        grid.addWidget(self.auto_thresholds, 0, 2, 1, 2)
+        grid.addWidget(label("Software protection", "section"), 0, 5, 1, 2)
+        self.ovp_enabled = QCheckBox("OVP, V")
+        self.ocp_enabled = QCheckBox("OCP, A")
+        self.ovp = QLineEdit()
+        self.ocp = QLineEdit()
+        for edit in (self.ovp, self.ocp):
+            edit.setFixedWidth(76)
+            edit.setMaxLength(20)
+            edit.textEdited.connect(self._mark_protection_dirty)
+        for check in (self.ovp_enabled, self.ocp_enabled):
+            check.clicked.connect(self._mark_protection_dirty)
+        self.auto_thresholds.clicked.connect(self._toggle_auto_thresholds)
+        grid.addWidget(self.ovp_enabled, 1, 0)
+        grid.addWidget(self.ocp_enabled, 1, 1)
+        grid.addWidget(self.ovp, 2, 0)
+        grid.addWidget(self.ocp, 2, 1)
+        self.protection_set = button("Set", self.set_hardware_protection, "primary")
+        self.protection_get = button("Get", self.get_hardware_protection, "primary")
+        hardware_actions = QHBoxLayout()
+        hardware_actions.setSpacing(5)
+        hardware_actions.addWidget(self.protection_set)
+        hardware_actions.addWidget(self.protection_get)
+        hardware_actions.addStretch()
+        for control in (self.protection_set, self.protection_get):
+            control.setFixedWidth(round(control.sizeHint().width() * 1.5))
+        grid.addLayout(hardware_actions, 2, 2, 1, 2)
+        grid.setColumnStretch(4, 1)
+        self.cc_enabled = QCheckBox("CC timeout, ms")
+        self.cc_timeout = QSpinBox()
+        self.cc_timeout.setRange(0, 600000)
+        self.cc_timeout.setFixedWidth(100)
+        self.cc_enabled.clicked.connect(self._mark_cc_dirty)
+        self.cc_timeout.valueChanged.connect(self._mark_cc_dirty)
+        grid.addWidget(self.cc_enabled, 1, 5, 1, 2)
+        grid.addWidget(self.cc_timeout, 2, 5)
+        self.cc_set = button("Set", self.set_cc_protection, "primary")
+        grid.addWidget(self.cc_set, 2, 6)
+        self.cc_set.setFixedWidth(round(self.cc_set.sizeHint().width() * 1.5))
+        timing_help = ("Sampled CC supervision: timeout starts at the first detected CC sample. "
+                       "Physical shutdown time depends on serial polling and response latency.")
+        self.cc_enabled.setToolTip(timing_help)
+        self.cc_timeout.setToolTip(timing_help)
+        layout.addWidget(self.protection_content)
+        body.addWidget(self.protection_card)
+        collapsed = self.theme_settings.value("protection_collapsed", True, type=bool) if self.theme_settings is not None else True
+        self._collapse_protection(collapsed)
+
+    def _collapse_protection(self, collapsed):
+        self.protection_content.setVisible(not collapsed)
+        self.protection_toggle.setArrowType(Qt.ArrowType.RightArrow if collapsed else Qt.ArrowType.DownArrow)
+        if self.theme_settings is not None:
+            self.theme_settings.setValue("protection_collapsed", collapsed)
+            self.theme_settings.sync()
+
+    def _mark_protection_dirty(self, *_):
+        self._protection_dirty = True
+        self._update_controls()
+
+    def _toggle_auto_thresholds(self, checked):
+        session = self._session()
+        if session is not None:
+            self._auto_threshold_preferences[session] = checked
+        self._update_controls()
+
+    def _propose_thresholds(self, state, hw):
+        """Edit GUI proposals only; no transport or session command."""
+        self.ovp.setText(fmt(max(1.0, state.voltage_setpoint + .5)))
+        if hw.ocp_current is not None:
+            self.ocp.setText(fmt(state.current_limit))
+        self._protection_dirty = (
+            float(self.ovp.text()) != hw.ovp_voltage
+            or self.ovp_enabled.isChecked() != hw.ovp_enabled
+            or (hw.ocp_current is not None and (
+                float(self.ocp.text()) != hw.ocp_current
+                or self.ocp_enabled.isChecked() != hw.ocp_enabled)))
+
+    def _mark_cc_dirty(self, *_):
+        self._cc_dirty = True
+        self._update_controls()
+
+    def _render_protection(self, session, s):
+        p = s.protection
+        hw = p.hardware if p else None
+        def badge(key, text, kind):
+            widget = self.protection_badges[key]
+            widget.setText(text)
+            set_property(widget, "kind", kind)
+
+        if p is None or hw is None:
+            self.protection_summary.setText("Protection unavailable")
+            for key in ("ovp", "ocp", "cc"):
+                badge(key, key.upper() + " ?", "off")
+            self.protection_badges["trip"].hide()
+            self.reset_trip_button.hide()
+            return
+        trip = p.trip_reason
+        badge("ovp", f"OVP {fmt(hw.ovp_voltage)} V" if hw.ovp_enabled else "OVP OFF",
+              "on" if hw.ovp_enabled else "off")
+        badge("ocp", "OCP N/A" if hw.ocp_current is None else
+              f"OCP {fmt(hw.ocp_current)} A" if hw.ocp_enabled else "OCP OFF",
+              "on" if hw.ocp_enabled else "off")
+        badge("cc", f"CC {p.cc_timeout_ms} ms" if p.cc_enabled else "CC OFF",
+              "on" if p.cc_enabled else "off")
+        badge("trip", "TRIPPED", "trip")
+        self.protection_badges["trip"].setVisible(bool(trip))
+        self.protection_summary.setText("Edits pending" if self._protection_dirty or self._cc_dirty else "")
+        for edit in (self.ovp, self.ocp):
+            set_property(edit, "dirty", self._protection_dirty and (edit is self.ovp or hw.ocp_current is not None))
+        self.reset_trip_button.setVisible(bool(trip))
+        self.auto_thresholds.setChecked(self._auto_threshold_preferences.get(session, p.auto_thresholds))
+        if not self._protection_dirty:
+            self.ovp.setText(fmt(hw.ovp_voltage))
+            self.ocp.setText("N/A" if hw.ocp_current is None else fmt(hw.ocp_current))
+            self.ovp_enabled.setChecked(hw.ovp_enabled)
+            self.ocp_enabled.setChecked(hw.ocp_enabled)
+        if not self._cc_dirty:
+            self.cc_timeout.blockSignals(True)
+            self.cc_timeout.setValue(p.cc_timeout_ms)
+            self.cc_timeout.blockSignals(False)
+            self.cc_enabled.setChecked(p.cc_enabled)
+
+    def get_setpoints(self):
+        try:
+            session, _ = self._require()
+            self._submit(session, "Get setpoints", session.get_setpoints, reset_fields=True)
+        except Exception as exc:
+            self._notify(str(exc), True)
+
+    def get_hardware_protection(self):
+        try:
+            session, _ = self._require()
+            self._submit(session, "Get hardware protection", session.get_hardware_protection)
+        except Exception as exc:
+            self._notify(str(exc), True)
+
+    def set_hardware_protection(self):
+        try:
+            session, s = self._require(off=True)
+            hw = s.protection.hardware
+            candidate = HardwareProtection(self.ovp_enabled.isChecked(), float(self.ovp.text()),
+                                           self.ocp_enabled.isChecked() if hw.ocp_current is not None else False,
+                                           float(self.ocp.text()) if hw.ocp_current is not None else None)
+            self._submit(session, "Set hardware protection", lambda: session.set_hardware_protection(
+                candidate, auto_thresholds=self.auto_thresholds.isChecked()))
+        except Exception as exc:
+            self._notify(str(exc), True)
+
+    def set_cc_protection(self):
+        try:
+            session, _ = self._require()
+            self._submit(session, "Set CC protection", lambda: session.set_software_protection(
+                enabled=self.cc_enabled.isChecked(), timeout_ms=self.cc_timeout.value()))
+        except Exception as exc:
+            self._notify(str(exc), True)
+
+    def reset_trip(self):
+        try:
+            session, _ = self._require(off=True)
+            if self._confirm("Reset trip", "Remove the fault cause and any external voltage/current source. "
+                             "Confirm the bench is safe. Output will remain OFF."):
+                self._submit(session, "Reset trip", session.reset_trip, reset_fields=True)
+        except Exception as exc:
+            self._notify(str(exc), True)
+
+    def _graph_collapsed(self, collapsed):
+        self.plot_card.setSizePolicy(QSizePolicy.Policy.Expanding,
+                                    QSizePolicy.Policy.Fixed if collapsed else QSizePolicy.Policy.Expanding)
+        self.detail_layout.setStretch(self.detail_layout.indexOf(self.plot_card), 0 if collapsed else 1)
+        self.detail_layout.setStretch(self.detail_layout.count()-1, 1 if collapsed else 0)
+        if self.theme_settings is not None:
+            self.theme_settings.setValue("graphs_collapsed", collapsed)
+            self.theme_settings.sync()
+
+    def _save_logging_preferences(self):
+        if self.theme_settings is not None:
+            self.theme_settings.setValue("log_to_file", self._logging_requested)
+            self.theme_settings.setValue("events_only", self._log_events_only)
+            self.theme_settings.sync()
+
+    def _start_daily_log(self):
+        try:
+            self.manager.start_daily_log(self.log_directory, demo=self.demo,
+                                         events_only=self._log_events_only)
+        except Exception as exc:
+            self._logging_requested = False
+            self._save_logging_preferences()
+            self._notify(f"Cannot start logging: {exc}", True)
+        self._update_log_status(force=True)
+
+    def _toggle_log(self, checked):
+        self._logging_requested = bool(checked)
+        self._save_logging_preferences()
+        if checked:
+            self._start_daily_log()
+        else:
+            self.manager.activity_log.stop()
+            self._update_log_status(force=True)
+
+    def _toggle_events_only(self, checked):
+        self._log_events_only = bool(checked)
+        self._save_logging_preferences()
+        self.manager.activity_log.set_events_only(checked)
+
+    def _update_log_status(self, *, force=False):
+        status = self.manager.activity_log.status
+        alive = self.manager.activity_log.alive
+        key = (status, alive)
+        if not force and key == self._last_log_status:
+            return
+        previous = self._last_log_status[0] if self._last_log_status else None
+        self._last_log_status = key
+        self.log_checkbox.blockSignals(True)
+        self.log_checkbox.setChecked(status.accepting)
+        self.log_checkbox.blockSignals(False)
+        self.log_checkbox.setEnabled(not self._closing and status.phase != "stopping"
+                                     and not (alive and status.phase in ("off", "error")))
+        self.log_state.setVisible(bool(status.path or status.error))
+        if status.error:
+            message = f"Logging failed: {status.error}"
+            if previous is None or previous.error != status.error:
+                if not self._closing:
+                    self._logging_requested = False
+                    self._save_logging_preferences()
+                self._notify(f"Logging stopped: {status.error}", True)
+        elif status.phase == "starting":
+            message = "Opening log…"
+        elif status.phase == "running":
+            message = f"Logging · {status.written} records"
+        elif status.phase == "stopping":
+            message = "Finalizing log…"
+        else:
+            message = f"Log saved · {status.written} records"
+        self.log_state.setText(message)
+        self.log_state.setAccessibleDescription(status.path + ("\n" + status.error if status.error else ""))
+        self.log_state.setObjectName("error" if status.error else "muted")
+        self.log_state.style().unpolish(self.log_state)
+        self.log_state.style().polish(self.log_state)
+
+    def _update_action_icons(self):
+        for widget, name in ((self.save, "save"), (self.recall, "recall"), (self.read_memory, "refresh")):
+            widget.setIconSize(QSize(16, 16))
+            widget.setIcon(action_icon(name))
+
+    def _change_theme(self, mode):
+        apply_theme(QApplication.instance(), mode)
+        if self.theme_settings is not None:
+            self.theme_settings.setValue("appearance", mode)
+            self.theme_settings.sync()
+        self._update_action_icons()
+        if self.power_button._appearance:
+            text, kind, _ = self.power_button._appearance
+            self.power_button.update_appearance(text, kind)
+        self.plot.apply_theme()
+        if self._archive_dialog is not None:
+            self._archive_dialog.panel.apply_theme()
+        self.output_badge.update()
+        self.devices.viewport().update()
+        self.memory_slot.update()
+        self.memory_slot.view().viewport().update()
 
     def _notify(self, text, error=False):
+        if error:
+            self.manager.activity_log.emit("ui_error", selected_port=self._selected, message=text)
         self.notice.setText(text)
         self.notice.setObjectName("error" if error else "muted")
         self.notice.style().unpolish(self.notice)
@@ -538,7 +948,8 @@ class MainWindow(QMainWindow):
             authorized = self.auto_refresh.isChecked()
             self._dismissed_errors.pop(port, None)
             session = self.manager.connect(replace(self.settings, port=port), allow_remote=True,
-                                           display=self.animate, refresh_on_connect=authorized)
+                                           display=self.animate, refresh_on_connect=authorized,
+                                           poll_mode=self.poll_mode, poll_interval=self.poll_interval, protect=True)
             if authorized:
                 self._unloaded_sessions.add(session)
             self._notify(f"{port}: connecting at {session.settings.baudrate} baud.")
@@ -559,19 +970,16 @@ class MainWindow(QMainWindow):
         if session is None:
             return
         s = session.snapshot
-        recording_running, count, _ = session.recording.status()
-        extra = "\nGraph capture stops; captured data remains in Offline recordings." if recording_running or count else ""
-        if self._confirm("Disconnect",
-                         f"Disconnect {s.port}?\nThe output is not automatically disabled.{extra}"):
-            if self.manager.get(s.port) is session:
-                self.disconnect_port(s.port)
-            else:
-                self._notify(f"{s.port}: session changed; disconnect cancelled.", True)
+        if self.manager.get(s.port) is session:
+            self.disconnect_port(s.port)
+        else:
+            self._notify(f"{s.port}: session changed; disconnect cancelled.", True)
 
     def open_settings(self):
-        dialog = SettingsDialog(self.settings, self.animate, self)
+        dialog = SettingsDialog(self.settings, self.animate, self,
+                                poll_mode=self.poll_mode, poll_interval=self.poll_interval)
         if dialog.exec() == QDialog.DialogCode.Accepted:
-            self.settings, self.animate = dialog.values()
+            self.settings, self.animate, self.poll_mode, self.poll_interval = dialog.values()
             self._notify("Connection settings updated for new connections only.")
 
     def _session(self):
@@ -585,6 +993,7 @@ class MainWindow(QMainWindow):
             self._selected = port
             self._selected_session = selected_session
             self._draft_dirty = False
+            self._protection_dirty = self._cc_dirty = False
             self._memory_key = None
             self.unloaded.blockSignals(True)
             self.unloaded.setChecked(selected_session in self._unloaded_sessions)
@@ -603,14 +1012,15 @@ class MainWindow(QMainWindow):
                 item.setSizeHint(QSize(0, 83))
                 self.devices.addItem(item)
             self._device_ports = ready
-            self.devices.setFixedHeight(min(310, max(82, 86 * len(ready))))
             if ready:
                 self.devices.setCurrentRow(ready.index(previous) if previous in ready else 0)
             self.devices.blockSignals(False)
             self._selection_changed()
         for row, port in enumerate(ready):
             s = self._snapshots[port]
-            if s.operation:
+            if s.protection and s.protection.trip_reason:
+                status, kind = "TRIPPED", "off"
+            elif s.operation:
                 status, kind = s.operation, "busy"
             elif not self._usable(s):
                 status, kind = "Output unknown", "unknown"
@@ -618,11 +1028,32 @@ class MainWindow(QMainWindow):
                 status, kind = ("Output ON", "on") if s.state.output_enabled else ("Output OFF", "off")
             model = s.identity.model if s.identity else "Unknown"
             item = self.devices.item(row)
-            data = (model, port, status, kind)
-            if item.data(DEVICE_ROLE) != data:
+            usable = self._usable(s)
+            measured_now = usable and not s.verification_pending
+            voltage = f"{measured(s.state.measured_voltage)} V" if measured_now else "—"
+            current = f"{measured(s.state.measured_current)} A" if measured_now else "—"
+            trip_data = None
+            if s.protection and s.protection.trip_reason:
+                reason = s.protection.trip_reason
+                reason = {"CC TIMEOUT": "CC PROTECTION TRIPPED",
+                          "OVERVOLTAGE_PROTECTION": "OVP TRIPPED",
+                          "OVERCURRENT_PROTECTION": "OCP TRIPPED"}.get(reason, reason.replace("_", " "))
+                confirmed = bool(s.protection.off_verified and s.state is not None and not s.state.output_enabled)
+                detail = "Output OFF · confirmed" if confirmed else "OFF NOT confirmed"
+                trip_data = (reason, detail, confirmed)
+            trip_changed = item.data(TRIP_ROLE) != trip_data
+            if trip_changed:
+                item.setData(TRIP_ROLE, trip_data)
+                item.setSizeHint(QSize(0, 112 if trip_data else 83))
+            data = (model, port, status, kind, voltage, current)
+            if item.data(DEVICE_ROLE) != data or trip_changed:
                 item.setData(DEVICE_ROLE, data)
-                item.setText(f"{model}\n{port} · RS-232\n{status}")
-                item.setToolTip(f"{model} · {port} · {status}")
+                item.setText(f"{model}\n{port} · RS-232\n{status}   {voltage}   {current}" +
+                             (f"\n{trip_data[0]}\n{trip_data[1]}" if trip_data else ""))
+        height = min(310, max(82, sum(self.devices.item(i).sizeHint().height()+3
+                                    for i in range(self.devices.count()))))
+        if self.devices.height() != height:
+            self.devices.setFixedHeight(height)
         self.empty_devices.setVisible(not ready)
         self.connection_count.setText(f"{len(ready)} device{'s' if len(ready) != 1 else ''} connected")
 
@@ -671,13 +1102,22 @@ class MainWindow(QMainWindow):
         return max(0.0, (datetime.now(timezone.utc) - s.state.timestamp_utc).total_seconds())
 
     def _usable(self, s):
-        return s is not None and s.state_is_current and self._age(s) <= self.MAX_AGE_SECONDS
+        if s is None or not s.state_is_current:
+            return False
+        session = self.manager.get(s.port)
+        # Allow the intentionally longer intervals without labelling every 10 s
+        # recording stale just before its next scheduled read.
+        limit = max(self.MAX_AGE_SECONDS, session.poll_interval*1.5)
+        return self._age(s) <= limit
 
     def open_archives(self):
-        entries = [value for session, value in self._archives.items() if session.recording.status()[1]]
-        if not entries:
-            self.archives_button.hide()
-            return
+        entries = [value for session, value in self._archives.items() if session.recording.status()[1] or session.recording.event_count()]
+        for snapshot in self.manager.snapshots():
+            if snapshot.status == SessionStatus.READY:
+                session = self.manager.get(snapshot.port)
+                running, count, _ = session.recording.status()
+                if not running and (count or session.recording.event_count()):
+                    entries.append((session, snapshot.identity.model, snapshot.port))
         if self._archive_dialog is None:
             self._archive_dialog = ArchiveDialog(self, notify=self._notify)
         self._archive_dialog.set_entries(entries)
@@ -691,16 +1131,26 @@ class MainWindow(QMainWindow):
                 continue
             self._pending.pop(port)
             try:
-                pending.future.result()
+                result = pending.future.result()
             except Exception as exc:
                 self._notify(f"{port} · {pending.action}: {exc}", True)
             else:
-                if pending.reset_fields and self._session() is pending.session:
-                    self._draft_dirty = False
+                if self._session() is pending.session:
+                    if pending.reset_fields:
+                        self._draft_dirty = False
+                    if pending.action in ("Set hardware protection", "Get hardware protection", "Recall", "Refresh configurations", "Reset trip"):
+                        self._protection_dirty = False
+                    elif pending.action == "Set setpoints" and self.auto_thresholds.isChecked():
+                        p = pending.session.snapshot.protection
+                        if p is not None and p.hardware is not None:
+                            self._propose_thresholds(result, p.hardware)
+                    if pending.action == "Set CC protection":
+                        self._cc_dirty = False
                 suffix = (
                     " (stored content cannot be independently read)" if pending.action == "Save"
                     else " · check instrument" if pending.action in ("Say Hello", "Say BEEP")
                     else " · 0 V setpoint / output OFF verified" if pending.action == "Refresh configurations"
+                    else " · software policy applied" if pending.action == "Set CC protection"
                     else " · verified by readback"
                 )
                 self._notify(f"{port} · {pending.action} completed{suffix}.")
@@ -710,15 +1160,22 @@ class MainWindow(QMainWindow):
         self._snapshots = {s.port: s for s in snapshots}
         for s in snapshots:
             session = self.manager.get(s.port)
+            trip = s.protection.trip_reason if s.protection else None
+            if trip and self._last_trip.get(session) != trip:
+                self._notify(f"{s.port} · TRIPPED: {trip}. Check output. Reset required.", True)
+            self._last_trip[session] = trip
             status_key = (session, s.status)
             if self._last_status.get(s.port) != status_key:
                 self._last_status[s.port] = status_key
                 if s.status in (SessionStatus.ERROR, SessionStatus.DISCONNECTED):
                     self._unloaded_sessions.discard(session)
-                    if session.recording.status()[1]:
+                    self._auto_threshold_preferences.pop(session, None)
+                    if session.recording.status()[1] or session.recording.event_count():
                         self._archives[session] = (session, s.identity.model if s.identity else "Unknown", s.port)
                 if s.status == SessionStatus.READY:
                     if s.error:
+                        if s.error.startswith("Auto-refresh skipped"):
+                            self._unloaded_sessions.discard(session)
                         self._notify(f"{s.port}: {s.error}", True)
                     else:
                         self._notify(f"{s.port} · {s.identity.model}: connected and initialized.")
@@ -727,15 +1184,17 @@ class MainWindow(QMainWindow):
                 elif s.status == SessionStatus.DISCONNECTED and not self._closing:
                     self._notify(f"{s.port}: disconnected. Output state is not monitored.")
         self._collect_futures()
-        self.archives_button.setVisible(any(session.recording.status()[1] for session in self._archives))
         self._reconcile_devices(snapshots)
         self._selection_changed()
         self._reconcile_tasks(snapshots)
         self._populate_ports()
         self._render_selected()
+        self._update_log_status()
         if self._closing and not any(self.manager.get(s.port).alive for s in snapshots):
-            self._shutdown_complete = True
-            self.close()
+            self.manager.activity_log.stop()
+            if not self.manager.activity_log.alive:
+                self._shutdown_complete = True
+                self.close()
 
     def _mark_dirty(self, *_):
         self._draft_dirty = True
@@ -759,45 +1218,59 @@ class MainWindow(QMainWindow):
         identity, settings = s.identity, session.settings
         self.model_label.setText(identity.model)
         self.metadata.setText(f"{identity.manufacturer} · {s.port} · {settings.baudrate} baud · "
-                              f"{settings.bytesize}{settings.parity}{settings.stopbits} · FW {identity.firmware_version}")
+                              f"{settings.bytesize}{settings.parity}{settings.stopbits} · "
+                              f"{session.poll_mode.value} / {session.poll_interval*1000:g} ms")
+        self.firmware_label.setText(f"FW {identity.firmware_version}")
         usable = self._usable(s)
         state = s.state
+        self._render_protection(session, s)
+        tripped = bool(s.protection and s.protection.trip_reason)
         if usable:
             if state.output_enabled and self.unloaded.isChecked():
                 self.unloaded.setChecked(False)
-            self.metrics["voltage"].setText(f"{measured(state.measured_voltage)} V")
-            self.metrics["current"].setText(f"{measured(state.measured_current)} A")
-            self.metrics["power"].setText(f"{measured(state.measured_power)} W")
-            self.metrics["mode"].setText(state.regulation_mode.value)
-            self.output_badge.setText("OUTPUT ON" if state.output_enabled else "OUTPUT OFF")
-            set_property(self.output_badge, "state", "on" if state.output_enabled else "off")
-            self.faults.setText("Faults: " + ", ".join(state.faults) if state.faults else "")
-            self.faults.setVisible(bool(state.faults))
-            self.applied.setText(f"Applied: {fmt(state.voltage_setpoint)} V  /  {fmt(state.current_limit)} A"
-                                 + ("  ·  unsaved edits" if self._draft_dirty else ""))
+            self.metrics["voltage"].setText("—" if s.verification_pending else f"{measured(state.measured_voltage)} V")
+            self.metrics["current"].setText("—" if s.verification_pending else f"{measured(state.measured_current)} A")
+            self.metrics["power"].setText("—" if s.verification_pending else f"{measured(state.measured_power)} W")
+            self.metrics["mode"].setText("TRIPPED" if tripped else state.regulation_mode.value)
+            set_property(self.metrics["mode"], "trip", tripped)
+            self.output_badge.set_status("TRIPPED" if tripped else "OUTPUT ON" if state.output_enabled else "OUTPUT OFF",
+                                         "off" if tripped else "on" if state.output_enabled else "off")
+            self.faults.setText(("TRIPPED: " + s.protection.trip_reason +
+                                 (" · OFF verified" if s.protection.off_verified else " · OFF NOT confirmed"))
+                                if tripped else "Faults: " + ", ".join(state.faults) if state.faults else "")
+            self.faults.setVisible(tripped or bool(state.faults))
+            self.applied.setText(f"Applied: {fmt(state.voltage_setpoint)} V  /  {fmt(state.current_limit)} A")
             if not self._draft_dirty:
-                self.voltage.setText(fmt(state.voltage_setpoint))
-                self.current.setText(fmt(state.current_limit))
+                # Qt setText resets the cursor/selection, including while the
+                # mouse is held. Do not rewrite identical values every GUI tick.
+                for edit, value in ((self.voltage, state.voltage_setpoint),
+                                    (self.current, state.current_limit)):
+                    text = fmt(value)
+                    if edit.text() != text:
+                        edit.setText(text)
             low = state.output_range == OutputRange.LOW
             set_property(self.low, "active", low)
             set_property(self.high, "active", not low)
             vmax, imax = self._limits(s)
             self.limits.setText(f"≤ {vmax:g} V / {imax:g} A")
+            full = s.full_state_timestamp
+            full_age = max(0., (datetime.now(timezone.utc)-full).total_seconds()) if full is not None else 0.
+            self.applied.setToolTip(self.applied.text() + "\nLast full setpoint/range readback" + (f": {full.astimezone().isoformat(timespec='seconds')}" if full else ""))
             self.sample_status.setText(
-                f"Live sample #{s.samples} · PC time {state.timestamp_utc.astimezone().strftime('%H:%M:%S')} · age {self._age(s):.1f} s")
+                "Updating measurements…" if s.verification_pending else
+                f"{session.poll_mode.value} · {session.poll_interval*1000:g} ms delay · Sample #{s.samples} · "
+                f"{state.timestamp_utc.astimezone().strftime('%H:%M:%S')} · age {self._age(s):.1f} s"
+                + (f" · full read {full_age:.1f} s ago" if session.poll_mode == PollingMode.FAST else ""))
         else:
             for value in self.metrics.values():
                 value.setText("—")
-            self.output_badge.setText("BUSY" if s.operation else "OUTPUT UNKNOWN")
-            set_property(self.output_badge, "state", "busy" if s.operation else "unknown")
+            self.output_badge.set_status("BUSY" if s.operation else "OUTPUT UNKNOWN",
+                                         "busy" if s.operation else "unknown")
             self.faults.hide()
             self.applied.setText("Waiting for verified state")
             self.limits.setText("—")
             set_property(self.low, "active", False)
             set_property(self.high, "active", False)
-            if not self._draft_dirty:
-                self.voltage.clear()
-                self.current.clear()
             self.sample_status.setText("Current measurements unavailable; plot contains historical samples only.")
         self._apply_dirty_style()
         key = (s.port, s.memory, s.configurations)
@@ -821,7 +1294,7 @@ class MainWindow(QMainWindow):
                 tooltip = (f"{full}\nLast {'saved' if record.source == 'save' else 'recalled'} values at "
                            f"{record.timestamp_utc.isoformat()} (not a live query of stored contents)."
                            if record else full+"\nStored values have not been read.")
-                self.memory_slot.setItemData(i, tooltip, Qt.ItemDataRole.ToolTipRole)
+                self.memory_slot.setItemData(i, tooltip, Qt.ItemDataRole.AccessibleDescriptionRole)
             if previous is not None:
                 index = self.memory_slot.findData(previous)
                 if index >= 0:
@@ -852,28 +1325,44 @@ class MainWindow(QMainWindow):
         s = session.snapshot if session else None
         idle = (not self._closing and s is not None and s.status == SessionStatus.READY
                 and s.operation is None and s.port not in self._pending)
-        valid = idle and self._usable(s)
+        usable = idle and self._usable(s)
+        valid = usable and not s.verification_pending
         off = valid and not s.state.output_enabled
-        safe_condition = valid and not s.state.faults and s.state.regulation_mode != RegulationMode.UNKNOWN
+        p = s.protection if s else None
+        tripped = bool(p and p.trip_reason)
+        safe_condition = valid and not tripped and not s.state.faults and s.state.regulation_mode != RegulationMode.UNKNOWN
+        hw = p.hardware if p else None
+        hardware_editable = bool(off and not tripped and hw is not None)
+        for widget in (self.ovp, self.ovp_enabled, self.protection_set):
+            widget.setEnabled(hardware_editable)
+        for widget in (self.ocp, self.ocp_enabled):
+            widget.setEnabled(bool(hardware_editable and hw.ocp_current is not None))
+        for widget in (self.cc_enabled, self.cc_timeout, self.cc_set):
+            widget.setEnabled(bool(valid and not tripped and p))
+        self.auto_thresholds.setEnabled(bool(valid and hw is not None))
+        self.protection_get.setEnabled(bool(valid and hw is not None))
+        self.reset_trip_button.setEnabled(bool(off and tripped))
+        self.get.setEnabled(bool(valid))
         slot = self.memory_slot.currentData() is not None
         editable = valid and (off or safe_condition)
         for edit in (self.voltage, self.current):
             edit.setEnabled(bool(editable))
         self.apply.setEnabled(bool(editable))
         for b, r in ((self.low, OutputRange.LOW), (self.high, OutputRange.HIGH)):
-            b.setEnabled(bool(off and not self._draft_dirty and s.state.output_range != r))
-        self.hello.setEnabled(bool(idle))
-        self.beep.setEnabled(bool(idle))
+            b.setEnabled(bool(off and not tripped and not self._draft_dirty and s.state.output_range != r))
+        self.hello.setEnabled(bool(idle and not tripped))
+        self.beep.setEnabled(bool(idle and not tripped))
+        set_property(self.power_button, "confirmedPending", bool(usable and s.verification_pending))
         if s is not None and s.operation:
             self._displayed_output_action = None
             text = "Switching…" if s.operation.startswith("Output ") else "Busy"
             self.power_button.update_appearance(text, "busy")
             self.power_button.setEnabled(False)
-        elif valid and s.state.output_enabled:
+        elif usable and s.state.output_enabled:
             self._displayed_output_action = False
             self.power_button.update_appearance("Output OFF", "on")
             self.power_button.setEnabled(True)
-        elif off:
+        elif usable and not s.state.output_enabled:
             self._displayed_output_action = True
             self.power_button.update_appearance("Output ON", "off")
             self.power_button.setEnabled(bool(safe_condition and not self._draft_dirty))
@@ -890,8 +1379,8 @@ class MainWindow(QMainWindow):
         self.save.setEnabled(bool(off and safe_condition and slot and not self._draft_dirty))
         self.unloaded.setEnabled(bool(idle))
         authorized = session in self._unloaded_sessions
-        self.recall.setEnabled(bool(authorized and off and slot and not self._draft_dirty))
-        self.read_memory.setEnabled(bool(authorized and off and not self._draft_dirty and s.profile))
+        self.recall.setEnabled(bool(authorized and off and not tripped and slot and not self._draft_dirty))
+        self.read_memory.setEnabled(bool(authorized and off and not tripped and not self._draft_dirty and s.profile))
 
     def _require(self, *, off=False, clean=False, usable=True):
         session = self._session()
@@ -900,7 +1389,7 @@ class MainWindow(QMainWindow):
         s = session.snapshot
         if s.status != SessionStatus.READY or s.operation is not None or s.port in self._pending:
             raise ValueError("Selected device is not idle and READY.")
-        if usable and not self._usable(s):
+        if usable and (not self._usable(s) or s.verification_pending):
             raise ValueError("No recent verified state. Wait for monitoring.")
         if off and (s.state is None or s.state.output_enabled):
             raise ValueError("Output must be confirmed OFF.")
@@ -948,9 +1437,6 @@ class MainWindow(QMainWindow):
         dialog.setIcon(QMessageBox.Icon.Question)
         dialog.setStandardButtons(QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No)
         dialog.setDefaultButton(QMessageBox.StandardButton.No)
-        if title == "Disconnect":
-            for code in (QMessageBox.StandardButton.Yes, QMessageBox.StandardButton.No):
-                dialog.button(code).setMinimumWidth(110)
         return dialog
 
     def _confirm(self, title, text):
@@ -977,7 +1463,7 @@ class MainWindow(QMainWindow):
                 # The dedicated button click is the explicit enable request.
                 self._submit(session, "Output ON", lambda: session.set_output(
                     True, confirm_output_on=True, expected_voltage=state.voltage_setpoint,
-                    expected_current=state.current_limit, expected_range=state.output_range))
+                    expected_current=state.current_limit, expected_range=state.output_range, auto_record=True))
             else:
                 self._submit(session, "Output OFF", lambda: session.set_output(False))
         except Exception as exc:
@@ -1044,19 +1530,50 @@ class MainWindow(QMainWindow):
     def resizeEvent(self, event):
         super().resizeEvent(event)
         if hasattr(self, "controls_layout"):
-            direction = (QBoxLayout.Direction.TopToBottom if self.width() < 1170
-                         else QBoxLayout.Direction.LeftToRight)
-            self.controls_layout.setDirection(direction)
-            if hasattr(self, "metrics"):
-                size = 21 if self.width() < 1050 else 26
-                for value in self.metrics.values():
-                    value.setStyleSheet(f"font-size: {size}px;")
+            self._fit_control_cards()
+        if hasattr(self, "metrics"):
+            size = 17 if self.width() < 900 else 20 if self.width() < self.DEFAULT_WIDTH else 25
+            for value in self.metrics.values():
+                value.set_preferred_pixels(size)
+
+    def _fit_control_cards(self):
+        """Prefer the side-by-side cards, keeping the full safety checkbox text.
+
+        Fonts differ across platforms. At the requested compact startup size,
+        try a slightly smaller font for that one long label only when needed;
+        if the cards still cannot fit, stack them rather than clip any control.
+        """
+        available = self.width() - 230 - 20 - 9
+        regular = "spacing: 5px;"
+        compact = "spacing: 3px; font-size: 11px;"
+
+        def required_width():
+            return (self.output_card.minimumSizeHint().width()
+                    + self.memory_card.minimumSizeHint().width()
+                    + self.controls_layout.spacing())
+
+        def checkbox_style(style):
+            if self.unloaded.styleSheet() != style:
+                self.unloaded.setStyleSheet(style)
+                self.unloaded.updateGeometry()
+                self.unloaded_row.invalidate()
+                self.memory_card.layout().invalidate()
+                self.memory_card.updateGeometry()
+
+        checkbox_style(regular)
+        if available < required_width() and self.width() >= self.DEFAULT_WIDTH:
+            checkbox_style(compact)
+        fits = available >= required_width()
+        if not fits:
+            checkbox_style(regular)
+        self.controls_layout.setDirection(QBoxLayout.Direction.LeftToRight if fits
+                                          else QBoxLayout.Direction.TopToBottom)
 
     def _dispose_graphs(self):
         self.timer.stop()
         self.plot.dispose()
         if self._archive_dialog is not None:
-            self._archive_dialog.panel.dispose()
+            self._archive_dialog.dispose()
 
     def closeEvent(self, event):
         if self._shutdown_complete:
@@ -1066,22 +1583,14 @@ class MainWindow(QMainWindow):
         if self._closing:
             event.ignore()
             return
-        active = any(self.manager.get(s.port).alive for s in self.manager.snapshots())
-        sessions = {self.manager.get(s.port) for s in self.manager.snapshots()} | set(self._archives)
-        recorded = any(session.recording.status()[1] for session in sessions)
-        warning = "Disconnect all sessions and exit?\n\nInstrument outputs are NOT automatically turned off."
-        if recorded:
-            warning += "\n\nIn-memory graph recordings will be lost. Export CSV before exiting."
-        if (active or recorded) and not self._confirm("Close PowerSupplyControl", warning):
-            event.ignore()
-            return
+        active = any(self.manager.get(s.port).alive for s in self.manager.snapshots()) or self.manager.activity_log.alive
         self._closing = True
         if self._archive_dialog is not None:
             self._archive_dialog.close()
         self.port_timer.stop()
         self.manager.request_close()
         for widget in (self.ports, self.connect_button, self.refresh_button,
-                       self.disconnect_button, self.settings_button, self.auto_refresh, self.devices):
+                       self.disconnect_button, self.settings_button, self.auto_refresh, self.devices, self.appearance, self.log_checkbox, self.events_only_checkbox, self.archives_button):
             widget.setEnabled(False)
         self._update_controls()
         self._notify("Closing sessions. Waiting for active operations and serial port cleanup...")

@@ -119,10 +119,12 @@ class SerialTransport(Transport):
 
     def query(self, command: str) -> str:
         payload = self._encode(command)
-        # Accept a query with one optional numeric slot argument, e.g. MEM:STAT:NAME? 1.
-        # Keep compound SCPI lines and injected commands out of this interface.
-        if not re.fullmatch(r"\*?[A-Za-z][A-Za-z0-9:]*\?(?: +[0-9]+)?", command.strip()):
-            raise ValueError("Expected a simple SCPI query, optionally with a numeric slot argument.")
+        # Accept one optional numeric slot or SCPI bound (MIN/MAX and long forms).
+        # E.g. MEM:STAT:NAME? 1, VOLT:PROT? MIN, CURR:PROT? MAX.
+        # Keep compound SCPI lines, extra arguments and injected commands out.
+        if not re.fullmatch(r"\*?[A-Za-z][A-Za-z0-9:]*\?(?: +(?:[0-9]+|MIN(?:IMUM)?|MAX(?:IMUM)?))?",
+                            command.strip(), flags=re.ASCII | re.IGNORECASE):
+            raise ValueError("Expected a simple SCPI query with at most one numeric, MIN or MAX argument.")
         with self._lock:
             ser = self._require_serial()
             self._write(payload)

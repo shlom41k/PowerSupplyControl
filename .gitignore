@@ -7,3 +7,12 @@ build/
 dist/
 *.spec
 *.log
+
+# Daily journals contain user measurement data.
+logs/
+
+# Locally created environments, Python tools and generated release metadata.
+venv/
+.env
+*.pysw
+src/power_supply_control/_build_info.py

@@ -1,3 +1,4 @@
+from typing import Callable
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from datetime import datetime
@@ -67,6 +68,20 @@ class DeviceState:
         return self.measured_voltage * self.measured_current
 
 
+
+@dataclass(frozen=True, slots=True)
+class RecalledSettings:
+    """Actual control values following a recall; no measured voltage/current."""
+    output_enabled: bool
+    output_range: OutputRange
+    voltage_setpoint: float
+    current_limit: float
+    regulation_mode: RegulationMode
+    condition_register: int
+    faults: tuple[str, ...]
+    timestamp_utc: datetime
+
+
 def parse_number(command: str, response: str) -> float:
     try:
         value = float(response.strip())
@@ -95,6 +110,13 @@ class PowerSupplyDriver(ABC):
     def read_state(self, *, on_progress: ProgressCallback | None = None) -> DeviceState:
         ...
 
+    def read_fast_state(self, previous: DeviceState) -> DeviceState | None:
+        """Refresh measurements/status only; None requests a complete read.
+        
+        Drivers without a short acquisition can always request a full read.
+        """
+        return None
+
     @abstractmethod
     def set_setpoints(self, *, voltage: float | None = None,
                       current: float | None = None, allow_live: bool = False,
@@ -113,8 +135,13 @@ class PowerSupplyDriver(ABC):
 
     def set_output_state(self, enabled: bool, *, expected_voltage: float | None = None,
                          expected_current: float | None = None,
-                         expected_range: OutputRange | None = None) -> DeviceState:
+                         expected_range: OutputRange | None = None,
+                         before_enable: Callable[[DeviceState], None] | None = None) -> DeviceState:
         """Set output and obtain a verified snapshot."""
+        if enabled and before_enable is not None:
+            before = self.read_state()
+            if not before.output_enabled:
+                before_enable(before)
         verified = self.set_output(enabled, expected_voltage=expected_voltage,
                                    expected_current=expected_current)
         state = self.read_state()
@@ -136,7 +163,8 @@ class PowerSupplyDriver(ABC):
         ...
 
     @abstractmethod
-    def recall_memory_slot(self, slot: int, *, confirm_unloaded: bool = False) -> DeviceState:
+    def recall_memory_slot(self, slot: int, *, confirm_unloaded: bool = False,
+                           settings_only: bool = False) -> DeviceState | RecalledSettings:
         ...
 
     @abstractmethod

@@ -3,7 +3,7 @@ from datetime import datetime
 from time import sleep
 from typing import Callable, Sequence
 
-from .drivers.base import ControlRejected, DeviceState, MemorySlotInfo, OutputRange, PowerSupplyDriver
+from .drivers.base import ControlRejected, DeviceState, MemorySlotInfo, OutputRange, PowerSupplyDriver, RecalledSettings
 from .progress import MemoryProgress
 from .state_reader import DISPLAY_STEP_SECONDS
 
@@ -11,7 +11,7 @@ from .state_reader import DISPLAY_STEP_SECONDS
 @dataclass(frozen=True, slots=True)
 class RecalledSlot:
     number: int
-    state: DeviceState
+    state: DeviceState | RecalledSettings
 
 
 @dataclass(frozen=True, slots=True)
@@ -25,7 +25,7 @@ class ConfigurationObservation:
     source: str
 
     @classmethod
-    def from_state(cls, slot: int, state: DeviceState, source: str):
+    def from_state(cls, slot: int, state: DeviceState | RecalledSettings, source: str):
         return cls(slot, state.voltage_setpoint, state.current_limit,
                    state.output_range, state.timestamp_utc, source)
 
@@ -98,7 +98,7 @@ def recall_slots(
     driver: PowerSupplyDriver, slots: Sequence[int], *,
     confirm_unloaded: bool = False, display: bool = False,
     on_progress: MemoryCallback | None = None, on_slot: SlotCallback | None = None,
-    before_slot: Callable[[int], None] | None = None,
+    before_slot: Callable[[int], None] | None = None, settings_only=False,
 ) -> list[RecalledSlot]:
     if confirm_unloaded is not True:
         raise ControlRejected("Disconnect the load and explicitly authorize instrument recall.")
@@ -111,7 +111,7 @@ def recall_slots(
     def read_one(slot):
         if before_slot is not None:
             before_slot(slot)
-        result = RecalledSlot(slot, driver.recall_memory_slot(slot, confirm_unloaded=True))
+        result = RecalledSlot(slot, driver.recall_memory_slot(slot, confirm_unloaded=True, **({"settings_only": True} if settings_only else {})))
         if on_slot is not None:
             on_slot(result)
         return result

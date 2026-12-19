@@ -146,11 +146,43 @@ class DiscoveryTests(unittest.TestCase):
             with self.subTest(kwargs=kwargs), self.assertRaises(ValueError):
                 SerialSettings("COM1", **kwargs)
 
+    def test_scpi_bound_arguments_are_forwarded(self):
+        class BoundsSerial(FakeSerial):
+            def write(self, data):
+                count = super().write(data)
+                if data.upper().rstrip().endswith((b" MIN", b" MINIMUM")):
+                    self.pending.extend(b"1.000\r\n")
+                elif data.upper().rstrip().endswith((b" MAX", b" MAXIMUM")):
+                    self.pending.extend(b"66.000\r\n")
+                return count
+
+        created = []
+        def factory(**kwargs):
+            fake = BoundsSerial(**kwargs)
+            created.append(fake)
+            return fake
+
+        t = SerialTransport(SerialSettings("COM4"), serial_factory=factory)
+        t.connect()
+        try:
+            for command, response in (
+                ("VOLT:PROT? MIN", "1.000"), ("VOLT:PROT? MAX", "66.000"),
+                ("VOLT:PROT? minimum", "1.000"), ("VOLT:PROT? MAXIMUM", "66.000"),
+                ("CURR:PROT? MIN", "1.000"), ("CURR:PROT? MAX", "66.000"),
+            ):
+                self.assertEqual(t.query(command), response)
+                self.assertEqual(created[0].writes[-1], command.encode("ascii") + b"\n")
+        finally:
+            t.close()
+
     def test_invalid_query_does_not_send(self):
         t, created = build()
         t.connect()
         try:
-            for command in ("OUTP ON\n*IDN?", "VOLT 12", ""):
+            for command in ("OUTP ON\n*IDN?", "VOLT 12", "",
+                            "VOLT:PROT? MIN;OUTP ON", "CURR:PROT? MAX\rOUTP ON",
+                            "VOLT:PROT? MIN MAX", "VOLT:PROT? ON",
+                            "VOLT:PROT? 1 MIN", "MEM:STAT:NAME? 1;OUTP ON"):
                 with self.subTest(command=command), self.assertRaises(ValueError):
                     t.query(command)
             self.assertEqual(created[0].writes, [])

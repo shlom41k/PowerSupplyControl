@@ -1,0 +1,67 @@
+stages:
+  - build
+
+variables:
+  PIP_DISABLE_PIP_VERSION_CHECK: "1"
+  PYTHONUTF8: "1"
+
+build_windows:
+  stage: build
+  tags:
+    - ltsc2022
+  image: "${PLG_CI_DOCKER_TAG}/mstools2022-rusty-python"
+  script:
+    - |
+      $ErrorActionPreference = 'Stop'
+      # Use Python 3.14 from the image, Windows launcher, or an explicit CI path.
+      $basePython = 'python'
+      $baseArgs = @()
+      if ($env:PSC_PYTHON) {
+        $basePython = $env:PSC_PYTHON
+      } else {
+        $detected = ''
+        if (Get-Command python -ErrorAction SilentlyContinue) {
+          $detected = (& python -c "import sys; print(f'{sys.version_info.major}.{sys.version_info.minor}')").Trim()
+        }
+        if ($detected -ne '3.14' -and (Get-Command py -ErrorAction SilentlyContinue)) {
+          $basePython = 'py'
+          $baseArgs = @('-3.14')
+        }
+      }
+      & $basePython @baseArgs -c "import sys; print(sys.version); assert sys.version_info[:2] == (3, 14), 'PowerSupplyControl requires Python 3.14'"
+      if ($LASTEXITCODE -ne 0) { throw 'Python 3.14 is required in the Windows runner image. Set PSC_PYTHON to its interpreter path if needed.' }
+      & $basePython @baseArgs -m venv .venv
+      if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      $py = Join-Path $PWD '.venv\Scripts\python.exe'
+      & $py -m pip install -r requirements-build.txt
+      if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      # Use a consistent virtual monitor for offscreen Qt tests.
+      $screen = Join-Path $PWD 'ci\offscreen-screen.json'
+      $env:QT_QPA_PLATFORM = "offscreen:configfile=$screen"
+      & $py -m unittest discover -s tests -v
+      if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      & $py build.py
+      if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      # Run the actual frozen GUI against demo instruments only. No real COM ports.
+      $env:QT_QPA_PLATFORM = 'offscreen'
+      $exe = (Resolve-Path 'dist\PowerSupplyControl.exe').Path
+      $process = Start-Process -FilePath $exe -ArgumentList '--smoke-test' -PassThru
+      if (-not $process.WaitForExit(120000)) {
+        Stop-Process -Id $process.Id -Force -ErrorAction SilentlyContinue
+        throw 'Packaged application smoke test timed out.'
+      }
+      if ($process.ExitCode -ne 0) {
+        throw "Packaged application smoke test failed: $($process.ExitCode)"
+      }
+      Get-Item $exe | Select-Object Name, Length, VersionInfo
+  artifacts:
+    name: "${CI_PROJECT_NAME}_${CI_COMMIT_SHORT_SHA}"
+    paths:
+      - dist/PowerSupplyControl.exe
+    expire_in: 4 weeks
+  rules:
+    - if: '$CI_COMMIT_BRANCH == "master"'
+    - if: '$CI_COMMIT_TAG'
