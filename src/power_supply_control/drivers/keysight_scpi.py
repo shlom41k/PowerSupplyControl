@@ -231,10 +231,7 @@ class KeysightScpiDriver(PowerSupplyDriver):
         }[self.profile.model]
 
     def _limits(self, output_range: OutputRange) -> tuple[float, float]:
-        p = self.profile
-        if output_range == OutputRange.LOW:
-            return p.low_voltage, p.low_current
-        return p.high_voltage, p.high_current
+        return self.profile.primary_channel.limits(output_range)
 
     def _validate_setpoints(self, voltage: float, current: float,
                             output_range: OutputRange) -> None:
@@ -336,6 +333,8 @@ class KeysightScpiDriver(PowerSupplyDriver):
             requested = OutputRange(output_range)
         except ValueError as exc:
             raise ControlRejected("Range must be LOW or HIGH.") from exc
+        if requested not in (OutputRange.LOW, OutputRange.HIGH):
+            raise ControlRejected("Range must be LOW or HIGH.")
         with self._operation_lock:
             before = verified_before if verified_before is not None else self.read_state()
             self._require_output_off(before)
@@ -422,7 +421,7 @@ class KeysightScpiDriver(PowerSupplyDriver):
 
     @property
     def supports_ocp(self) -> bool:
-        return self.profile.family == "E363xA"
+        return self.profile.capabilities.ocp
 
     def read_protection(self) -> HardwareProtection:
         with self._operation_lock:
@@ -502,7 +501,7 @@ class KeysightScpiDriver(PowerSupplyDriver):
 
     @property
     def supports_memory_names(self) -> bool:
-        return self.profile.family == "E364xA"
+        return self.profile.capabilities.memory_names
 
     def _validate_memory_slot(self, slot: int) -> None:
         if isinstance(slot, bool) or not isinstance(slot, int) or not 1 <= slot <= self.profile.memory_locations:

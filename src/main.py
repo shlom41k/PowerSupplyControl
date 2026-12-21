@@ -136,8 +136,11 @@ def main(argv=None) -> int:
         print(f"Serial:       {identity.serial_number}")
         print(f"Firmware:     {identity.firmware_version}")
         print(f"Family:       {profile.family}")
-        print(f"LOW range:    {profile.low_voltage:g} V / {profile.low_current:g} A")
-        print(f"HIGH range:   {profile.high_voltage:g} V / {profile.high_current:g} A")
+        for channel in profile.channels:
+            if profile.channel_count > 1:
+                print(f"Channel:      {channel.identifier}")
+            for limits in channel.ranges:
+                print(f"{(limits.name + ' range:'):<14}{limits.voltage_max:g} V / {limits.current_max:g} A")
         print(f"Memory slots: {profile.memory_locations}")
         if locations is not None:
             print("\n========== MEMORY LOCATIONS ==========")

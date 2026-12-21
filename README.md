@@ -4,11 +4,11 @@
 
 # Power Supply Control
 
-**PowerSupplyControl** is a Windows desktop application for controlling, monitoring and recording data from Agilent / HP / Keysight programmable DC power supplies over RS-232 (SCPI).
+**PowerSupplyControl** is a Windows desktop application for controlling, monitoring and recording data from Agilent / HP / Keysight programmable DC power supplies over RS-232 and Ethernet (SCPI).
 
 It provides a single workspace for multiple instruments, making it convenient to set up laboratory measurements, observe the behavior of a device under test and analyze voltage, current and power over time.
 
-**Version:** 1.0.0 · **Platform:** Windows · **Python:** 3.14
+**Version:** 1.1.0 · **Platform:** Windows · **Python:** 3.14
 
 ## Main window
 
@@ -20,13 +20,15 @@ It provides a single workspace for multiple instruments, making it convenient to
 
 ### Instrument control
 
-- Connect to multiple power supplies through independent COM ports.
-- Automatically identify supported instruments and display their model, firmware and connection parameters.
-- Set and read voltage and current limit, select LOW / HIGH output ranges and control the output state.
+- Connect to multiple power supplies through independent RS-232 (COM port) or Ethernet (IP address and TCP port) sessions.
+- Automatically identify supported instruments on connection and display their model, firmware and connection parameters.
+- Assign custom instrument names and retain them between launches.
+- Automatically adapt the control panel to the instrument capabilities. Selecting a device also selects its connection interface; the last Ethernet IP address and port are retained.
+- Set and read voltage and current limit, select LOW / HIGH output ranges where supported, and control the output state.
 - Monitor measured voltage, current, calculated power and CV / CC regulation mode in real time.
 - View live measurements and output indicators for all connected instruments in the Devices panel.
-- Save, recall and refresh instrument memory configurations, including last observed voltage, current limit and range. Identify a physical instrument using **Say Hello** or **Say BEEP**.
-- Configure FAST / SLOW polling and the delay between polls. Actual measurement intervals depend on serial communication and instrument response times.
+- Save, recall and refresh instrument memory configurations, including last observed voltage, current limit and range. Identify a physical instrument using **Say Hello** or **Say BEEP**, where supported.
+- Configure FAST / SLOW polling and the delay between polls. Actual measurement intervals depend on communication latency and instrument response times.
 - Choose between Light and Dark themes with persistent interface preferences.
 
 ### Graphs and offline analysis
@@ -45,9 +47,10 @@ The main window uses peak-preserving display reduction for large recordings, whi
 - Read and configure hardware overvoltage (OVP) and overcurrent (OCP) protection where supported by the instrument.
 - Suggest protection thresholds from output setpoints without automatically writing them to the instrument.
 - Monitor sustained CC operation using configurable software CC timeout protection.
-- Display a latched **TRIPPED** state, record detected protection events and require an explicit reset before re-enabling the output.
+- For N5700 instruments, configure software UNREGULATED (UNR) protection, including a startup retry timeout (500 ms by default) and retry delay (20 ms by default). Confirmed UNR settings are retained for instruments with a valid serial number.
+- Display a latched **TRIPPED** state, record detected protection events and require an explicit reset before re-enabling the output. N5700 hardware trips must be cleared at the instrument.
 
-> **Important:** Software protection is sampled through serial communication; it is not an emergency stop or a guaranteed hardware shutdown mechanism. Memory Recall / Refresh, including auto-refresh on connection, may briefly energize the output. Disconnect the load and external control wiring before recalling configurations. Normal Disconnect and application exit return the instrument to LOCAL **without automatically switching its output OFF**. Always verify the instrument state and use appropriate independent hardware protection.
+> **Important:** Software protection is sampled through serial or network communication; it is not an emergency stop or a guaranteed hardware shutdown mechanism. Memory Recall / Refresh, including auto-refresh on connection, may briefly energize the output. Disconnect the load and external control wiring before recalling configurations. Normal Disconnect and application exit return the instrument to LOCAL **without automatically switching its output OFF**. Always verify the instrument state and use appropriate independent hardware protection.
 
 ### Activity logging
 
@@ -62,12 +65,13 @@ Both logging preferences are retained between launches. Graph CSV export is sepa
 
 ## Supported instruments
 
-| Series | Models in the device registry | Bench-tested model |
-| --- | --- | --- |
-| E364xA | E3640A, E3641A, E3642A, E3643A, E3644A, E3645A | **E3645A** |
-| E363xA | E3632A, E3633A, E3634A | **E3634A** |
+| Series | Interface | Models in the device registry | Bench-tested model |
+| --- | --- | --- | --- |
+| E364xA | RS-232 | E3640A, E3641A, E3642A, E3643A, E3644A, E3645A | **E3645A** |
+| E363xA | RS-232 | E3632A, E3633A, E3634A | **E3634A** |
+| N5700 | Ethernet | N5741A–N5752A, N5761A–N5772A (24 models) | **N5767A** |
 
-The E3645A and E3634A have been tested on real hardware. Other listed models are included in the registry but have not been individually validated on the bench. Available ranges, memory slots and protection features depend on the model.
+The E3645A, E3634A and N5767A have been tested on real hardware. Other listed models are included in the registry but have not been individually validated on the bench. Available ranges, memory slots and protection features depend on the model. N5700 instruments use raw TCP SCPI (default port **5025**) and are available in the normal launch mode. Hardware OVP is always active on N5700, OCP trips on CC operation when enabled, and instrument memory controls are not available for this series. UART is reserved for future support.
 
 ## Technology stack
 
@@ -78,6 +82,7 @@ The E3645A and E3634A have been tested on real hardware. Other listed models are
 | PyQtGraph | 0.14.0 | Interactive charts |
 | NumPy | 2.5.5 | Measurement storage and processing |
 | pyserial | 3.5 | Serial communication |
+| Python socket | Standard library | Ethernet TCP communication |
 | PyInstaller | 6.22.3 | Standalone executable build |
 
 ## Running from source
@@ -97,11 +102,11 @@ Launch the application:
 .\.venv\Scripts\python.exe .\src\gui_main.py
 ```
 
-If you already have a Python 3.14 virtual environment, reuse it.
+If you already have a Python 3.14 virtual environment, reuse it. Choose RS-232 or Ethernet in the connection panel, select a COM port or enter the IP address, and click **Connect**.
 
 ### Demo mode
 
-Try the interface using simulated instruments, without connecting a physical power supply:
+Try the interface using simulated RS-232 and Ethernet instruments, without connecting a physical power supply:
 
 ```powershell
 .\.venv\Scripts\python.exe .\src\gui_main.py --demo
@@ -123,6 +128,8 @@ dist/PowerSupplyControl.exe
 ```
 
 The target computer does not need Python installed. Use a writable application directory for daily logging and install the appropriate USB-to-serial adapter driver if required.
+
+The project also includes a GitLab CI configuration for automated tests, Windows EXE builds and a packaged application smoke test with simulated RS-232 and Ethernet instruments.
 
 ## Version history
 

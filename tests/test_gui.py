@@ -1,6 +1,7 @@
 """Offscreen end-to-end GUI tests using isolated simulated instruments."""
 import os
 import json
+from dataclasses import replace
 from pathlib import Path
 import unittest
 from unittest.mock import patch
@@ -12,18 +13,20 @@ try:
     from PySide6.QtCore import Qt, QSettings, QPoint
     from tempfile import TemporaryDirectory
     from PySide6.QtTest import QTest
-    from PySide6.QtWidgets import QApplication, QDialogButtonBox, QBoxLayout, QFileDialog, QWidget, QFrame
+    from PySide6.QtWidgets import QApplication, QDialogButtonBox, QBoxLayout, QFileDialog, QWidget, QFrame, QInputDialog
 except ImportError:
     QApplication = None
 
 if QApplication is not None:
     from src.power_supply_control.gui.demo import DEMO_PORTS, DemoTransport
     from src.power_supply_control.gui.theme import apply_theme, current_theme, themed, POWER, OFF_RED, GREEN, UNKNOWN_GRAY
-    from src.power_supply_control.gui.window import MainWindow, SettingsDialog
-    from src.power_supply_control.gui.widgets import DEVICE_ROLE, TRIP_ROLE
+    from src.power_supply_control.gui.window import MainWindow, SettingsDialog, ConnectionCard
+    from src.power_supply_control.gui.widgets import DEVICE_ROLE, TRIP_ROLE, ALIAS_ROLE
     from src.power_supply_control.sessions import PollingMode, FAST_DELAYS_MS, SLOW_DELAYS_MS
-    from src.power_supply_control.sessions import DeviceManager, SessionStatus
+    from src.power_supply_control.sessions import DeviceManager, SessionStatus, SessionSnapshot
+    from src.power_supply_control.identity import DeviceIdentity
     from src.power_supply_control.transport.base import TransportError
+    from src.power_supply_control.registry import RangeLimits, OutputChannelProfile
 
     class RecordingDemo(DemoTransport):
         def __init__(self, settings):
@@ -107,12 +110,532 @@ class GuiTests(unittest.TestCase):
     def select(self, port):
         row = self.window._device_ports.index(port)
         self.window.devices.setCurrentRow(row)
+        self.window.devices.itemClicked.emit(self.window.devices.item(row))
         QTest.qWait(40)
 
     def field(self, edit, value):
         edit.setFocus()
         edit.selectAll()
         QTest.keyClicks(edit, str(value))
+
+    def test_user_instrument_names_and_journal(self):
+        w = self.window
+        self.ready("COM35")
+        self.ready("COM37")
+        session = self.manager.get("COM35")
+        self.assertEqual(w._selected, "COM37")
+        original = session.snapshot.identity
+        self.assertEqual(session.snapshot.device_name, original.model)
+        with patch.object(QInputDialog, "getText", return_value=("FPGA Core", True)):
+            w.rename_instrument(session)
+        self.assertEqual(w._selected, "COM37")
+        self.assertEqual(session.snapshot.identity, original)
+        self.assertEqual(session.snapshot.device_name, "FPGA Core")
+        item = w.devices.item(w._device_ports.index("COM35"))
+        self.assertEqual(item.data(ALIAS_ROLE), "FPGA Core")
+        self.assertIn(original.model, item.text())
+        self.select("COM35")
+        self.assertEqual(w.model_label.text(), "FPGA Core")
+        self.assertIn(original.model, w.metadata.text())
+        self.assertIn("COM35", w.metadata.text())
+        with patch.object(QInputDialog, "getText", return_value=("ignored", False)):
+            w.rename_instrument(session)
+        self.assertEqual(session.snapshot.alias, "FPGA Core")
+        self.assertIsNone(self.manager.get("COM37").snapshot.alias)
+        # Active graph acquisition and identity are unaffected by a rename.
+        w.plot.start()
+        self.wait(lambda: session.recording.status()[1] > 0)
+        w._set_instrument_name(session, "Питание FPGA")
+        self.assertTrue(session.recording.status()[0])
+        self.assertEqual(session.snapshot.alias, "Питание FPGA")
+        w._set_instrument_name(session, None)
+        self.assertEqual(session.snapshot.device_name, original.model)
+        self.assertIsNone(item.data(ALIAS_ROLE))
+        self.assertEqual(w.model_label.text(), original.model)
+        self.assertTrue(session.recording.status()[0])
+        path = Path(self.manager.activity_log.status.path)
+        self.manager.activity_log.stop()
+        self.wait(lambda: not self.manager.activity_log.alive)
+        records = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
+        renames = [r for r in records if r["event"] == "device_renamed"]
+        self.assertEqual([r["device_name"] for r in renames],
+                         ["FPGA Core", "Питание FPGA", original.model])
+        self.assertEqual([r["previous_name"] for r in renames],
+                         [original.model, "FPGA Core", "Питание FPGA"])
+        self.assertTrue(all(r["model"] == original.model and r["port"] == "COM35" for r in renames))
+        self.assertTrue(any(r["event"] == "graph_run" and r["device_name"] == "FPGA Core"
+                            for r in records))
+
+    def test_user_instrument_names_restored_in_new_window(self):
+        w = self.window
+        self.ready("COM35")
+        with TemporaryDirectory() as folder:
+            filename = folder + "/gui.ini"
+            w.theme_settings = QSettings(filename, QSettings.Format.IniFormat)
+            w._set_instrument_name(self.manager.get("COM35"), "FPGA AUX")
+            self.assertIsNotNone(w.theme_settings.value("demo_device_names"))
+            self.assertIsNone(w.theme_settings.value("device_names"))
+            manager = DeviceManager(transport_factory=DemoTransport, poll_interval=0.1)
+            other = MainWindow(manager, lambda: DEMO_PORTS, demo=True,
+                               theme_settings=QSettings(filename, QSettings.Format.IniFormat),
+                               log_directory=Path(folder)/"logs")
+            other.animate = False
+            other.show()
+            try:
+                other.auto_refresh.setChecked(False)
+                other.ports.setCurrentIndex(other.ports.findData("COM35"))
+                other.connect_button.click()
+                self.wait(lambda: "COM35" in other._device_ports)
+                self.assertEqual(manager.get("COM35").snapshot.alias, "FPGA AUX")
+                self.assertEqual(other.model_label.text(), "FPGA AUX")
+                self.assertIn("E3645A", other.metadata.text())
+                path = Path(manager.activity_log.status.path)
+                manager.activity_log.stop()
+                self.wait(lambda: not manager.activity_log.alive)
+                records = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
+                self.assertTrue(any(r["event"] == "identified" and r["device_name"] == "FPGA AUX"
+                                    for r in records))
+            finally:
+                other.close()
+                manager.close()
+                other.deleteLater()
+                QTest.qWait(100)
+                w.theme_settings = None
+
+    def test_connection_interface_selector_preserves_serial_workflow(self):
+        w = self.window
+        selector = w.interface_selector
+        self.assertEqual([selector.itemText(i) for i in range(selector.count())],
+                         ["RS-232", "Ethernet", "UART"])
+        self.assertEqual(w.connection_interface, "RS-232")
+        self.assertTrue(selector.model().item(0).isEnabled())
+        self.assertTrue(selector.model().item(1).isEnabled())
+        self.assertFalse(selector.model().item(2).isEnabled())
+        selector.setCurrentIndex(2)
+        self.assertEqual(w.connection_interface, "RS-232")
+        self.assertEqual(self.manager.snapshots(), ())
+        # The selector and all connection controls fit the existing compact window.
+        for width in (980, 850):
+            w.resize(width, 700)
+            QTest.qWait(40)
+            self.assertEqual(w.width(), width)
+            for widget in (selector, w.ports, w.refresh_button, w.settings_button,
+                           w.connect_button, w.disconnect_button, w.appearance):
+                self.assertGreaterEqual(widget.mapTo(w, widget.rect().topLeft()).x(), 0)
+                self.assertLess(widget.mapTo(w, widget.rect().topRight()).x(), w.width())
+            self.assertEqual(selector.mapTo(w, selector.rect().center()).y(),
+                             w.ports.mapTo(w, w.ports.rect().center()).y())
+        self.ready("COM35")
+        self.assertTrue(w.disconnect_button.isEnabled())
+        self.ready("COM37")
+        self.assertEqual(set(w._device_ports), {"COM35", "COM37"})
+        self.assertEqual(w.connection_interface, "RS-232")
+
+    def test_ethernet_identification_keeps_serial_session_and_is_demo_only(self):
+        from threading import Event
+        w = self.window
+        self.ready("COM35")
+        session = self.manager.get("COM35")
+        w.plot.start()
+        self.wait(lambda: session.recording.status()[1] > 0)
+        before = session.recording.status()[1]
+        auto = w.auto_refresh.isChecked()
+        selector = w.interface_selector
+        selector.setCurrentIndex(selector.findData("Ethernet"))
+        self.assertTrue(w.connect_button.isHidden())
+        self.assertTrue(w.ethernet_connect_button.isVisible())
+        self.assertTrue(w.ports.isHidden())
+        self.assertTrue(w.auto_refresh.isHidden())
+        self.assertTrue(w.ethernet_host.isVisible())
+        self.assertFalse(w.connect_button.isEnabled())
+        self.assertFalse(w.disconnect_button.isEnabled())
+        self.assertEqual(w.ethernet_port.value(), 5025)
+        w.ethernet_host.setText("192.0.2.1")
+        self.assertFalse(w.disconnect_button.isEnabled())
+        for width in (980, 850):
+            w.resize(width, 700)
+            QTest.qWait(40)
+            self.assertEqual(w.width(), width)
+            for widget in (selector, w.ethernet_host, w.ethernet_port,
+                           w.ethernet_connect_button, w.disconnect_button, w.appearance):
+                self.assertGreaterEqual(widget.mapTo(w, widget.rect().topLeft()).x(), 0)
+                self.assertLess(widget.mapTo(w, widget.rect().topRight()).x(), w.width())
+        w._identify_ethernet()
+        self.wait(lambda: w._ethernet_future is None)
+        self.assertIn("N5767A", w.ethernet_status.text())
+        self.assertIn("DEMO-LAN", w.ethernet_status.text())
+        self.assertFalse(w.disconnect_button.isEnabled())
+        w.disconnect_selected()  # Direct invocation is also guarded.
+        self.assertEqual(session.snapshot.status, SessionStatus.READY)
+        self.assertEqual(w._device_ports, ("COM35",))
+        self.assertIs(self.manager.get("COM35"), session)
+        self.assertTrue(session.recording.status()[0])
+        self.wait(lambda: session.recording.status()[1] > before)
+        self.click(w.clear_errors)
+        self.assertTrue(w.ethernet_status.isHidden())
+        selector.setCurrentIndex(selector.findData("RS-232"))
+        self.assertTrue(w.ethernet_host.isHidden())
+        self.assertEqual(w.auto_refresh.isChecked(), auto)
+        self.assertEqual(w.connect_button.text(), "Connect")
+        self.assertTrue(w.ports.isVisible())
+
+    def test_ethernet_identification_async_error_and_shutdown(self):
+        from threading import Event
+        w = self.window
+        w.interface_selector.setCurrentIndex(w.interface_selector.findData("Ethernet"))
+        w.ethernet_host.setText("not-an-ip")
+        w._identify_ethernet()
+        self.assertIsNone(w._ethernet_future)
+        self.assertIn("Invalid endpoint", w.ethernet_status.text())
+        started, release = Event(), Event()
+        self.addCleanup(release.set)
+        def slow_probe(settings):
+            started.set()
+            if not release.wait(2):
+                raise TransportError("probe wait expired")
+            raise TransportError("Test timeout")
+        w._ethernet_probe = slow_probe
+        w.ethernet_host.setText("127.0.0.1")
+        w._identify_ethernet()
+        self.wait(started.is_set)
+        self.assertFalse(w.connect_button.isEnabled())
+        self.assertIsNotNone(w._ethernet_future)
+        self.assertEqual(self.manager.snapshots(), ())
+        w.close()
+        self.assertFalse(w._shutdown_complete)
+        release.set()
+        self.wait(lambda: w._shutdown_complete)
+        self.assertIsNone(w._ethernet_future)
+        self.assertIn("Test timeout", w.ethernet_status.text())
+
+    def test_released_n5767a_gui_connects_without_opt_in(self):
+        from src.power_supply_control.gui.demo_n5700 import DemoN5700Transport
+        with TemporaryDirectory() as folder:
+            manager=DeviceManager(ethernet_transport_factory=DemoN5700Transport)
+            w=MainWindow(manager, lambda: [], log_directory=Path(folder)/"logs")
+            w.show()
+            try:
+                w.interface_selector.setCurrentIndex(w.interface_selector.findData("Ethernet"))
+                w.ethernet_host.setText("192.0.2.1")
+                self.assertTrue(w.ethernet_connect_button.isVisible())
+                self.assertTrue(w.ethernet_connect_button.isEnabled())
+                w._connect_ethernet()
+                self.wait(lambda: "TCP://192.0.2.1:5025" in w._device_ports)
+                snapshot = manager.get("TCP://192.0.2.1:5025").snapshot
+                self.assertEqual(snapshot.identity.model, "N5767A")
+                self.assertNotIn("EXPERIMENTAL", w.firmware_label.text())
+            finally:
+                w.close()
+                manager.close()
+                w.deleteLater()
+                QTest.qWait(100)
+
+    def test_connection_card_does_not_force_sidebar_overflow(self):
+        w = self.window
+        endpoint = "TCP://169.254.139.58:5025"
+        card = ConnectionCard(endpoint, lambda port: None)
+        w.task_layout.insertWidget(0, card)
+        try:
+            snapshot = SessionSnapshot(endpoint, SessionStatus.CONNECTING,
+                                       identity=DeviceIdentity("Agilent Technologies", "N5767A", "SN1", "1"),
+                                       operation="Read initial protection")
+            card.render(snapshot)
+            for mode in ("light", "dark"):
+                apply_theme(self.app, mode)
+                for width in (980, 850):
+                    w.resize(width, 560)
+                    QTest.qWait(50)
+                    viewport = w.task_scroll.viewport()
+                    self.assertLessEqual(w.task_scroll.widget().width(), viewport.width())
+                    self.assertLessEqual(card.mapTo(viewport, card.rect().topRight()).x(),
+                                         viewport.rect().right())
+                    self.assertIn("N5767A", card.title.text())
+        finally:
+            w.task_layout.removeWidget(card)
+            card.deleteLater()
+            apply_theme(self.app, "dark")
+
+    def test_both_protection_separators_and_profile_switching(self):
+        w = self.window
+        self.ready("COM35")
+        w._collapse_protection(False)
+        self.assertTrue(w.protection_separator.isVisible())
+        self.assertTrue(w.unr_separator.isVisible())
+        self.assertTrue(w.unr_group.isHidden())
+        w.interface_selector.setCurrentIndex(w.interface_selector.findData("Ethernet"))
+        w.ethernet_host.setText("192.0.2.1")
+        self.click(w.ethernet_connect_button)
+        endpoint = "TCP://192.0.2.1:5025"
+        self.wait(lambda: endpoint in w._device_ports)
+        self.select(endpoint)
+        QTest.qWait(40)
+        for widget in (w.protection_separator, w.unr_group, w.unr_separator):
+            self.assertTrue(widget.isVisible())
+        self.assertLess(w.protection_separator.geometry().right(), w.unr_group.geometry().left())
+        self.assertLess(w.unr_group.geometry().right(), w.unr_separator.geometry().left())
+        self.assertLess(w.unr_separator.geometry().right(), w.software_heading.geometry().left())
+        for column in (4, 6, 8, 10):
+            self.assertEqual(w.protection_grid.columnStretch(column), 1)
+        self.select("COM35")
+        self.assertTrue(w.unr_group.isHidden())
+        self.assertTrue(w.unr_separator.isVisible())
+        self.assertEqual(w.protection_grid.columnStretch(4), 0)
+        self.assertEqual(w.protection_grid.columnStretch(10), 0)
+
+    def test_n5700_unr_settings_and_groups(self):
+        w = self.window
+        w.interface_selector.setCurrentIndex(w.interface_selector.findData("Ethernet"))
+        w.ethernet_host.setText("192.0.2.1")
+        self.click(w.ethernet_connect_button)
+        endpoint = "TCP://192.0.2.1:5025"
+        self.wait(lambda: endpoint in w._device_ports)
+        self.select(endpoint)
+        w._collapse_protection(False)
+        QTest.qWait(30)
+        self.assertTrue(w.unr_group.isVisible())
+        self.assertTrue(w.unr_separator.isVisible())
+        self.assertTrue(w.unr_enabled.isChecked())
+        self.assertEqual(w.unr_timeout.value(), 500)
+        self.assertEqual(w.unr_retry.value(), 20)
+        w.unr_timeout.setValue(1200)
+        w.unr_retry.setValue(40)
+        self.click(w.unr_enabled)
+        self.assertFalse(w.unr_timeout.isEnabled())
+        self.click(w.cc_set)
+        session = self.manager.get(endpoint)
+        self.wait(lambda: endpoint not in w._pending)
+        policy = session.snapshot.protection.unr_policy
+        self.assertEqual((policy.enabled, policy.timeout_ms, policy.retry_delay_ms),
+                         (False, 1200, 40))
+        self.assertEqual(w.protection_badges["unr"].text(), "UNR OFF")
+
+    def test_ethernet_connect_does_not_show_confirmation(self):
+        w = self.window
+        w.interface_selector.setCurrentIndex(w.interface_selector.findData("Ethernet"))
+        w.ethernet_host.setText("192.0.2.1")
+        w.demo = False
+        # No real socket; exercise production confirmation path.
+        from src.power_supply_control.gui.demo_n5700 import DemoN5700Transport
+        with patch.object(w.manager, "connect", wraps=w.manager.connect) as connect,              patch.object(w, "_confirm", side_effect=AssertionError("Unexpected confirmation")):
+            with patch.object(w.manager, "_ethernet_transport_factory", DemoN5700Transport):
+                self.click(w.ethernet_connect_button)
+                self.wait(lambda: "TCP://192.0.2.1:5025" in w._device_ports)
+            self.assertEqual(connect.call_count, 1)
+        w.demo = True
+
+    def test_n5700_demo_control_and_gui_adaptation(self):
+        w=self.window
+        self.ready("COM35")
+        serial=self.manager.get("COM35")
+        w.interface_selector.setCurrentIndex(w.interface_selector.findData("Ethernet"))
+        w.ethernet_host.setText("192.0.2.1")
+        self.assertTrue(w.ethernet_connect_button.isVisible())
+        self.click(w.ethernet_connect_button)
+        endpoint="TCP://192.0.2.1:5025"
+        self.wait(lambda: endpoint in w._device_ports)
+        self.select(endpoint)
+        s=self.manager.get(endpoint)
+        self.assertEqual(s.snapshot.identity.model,"N5767A")
+        self.assertEqual(s.snapshot.state.output_range.value,"FIXED")
+        self.assertTrue(w.memory_card.isHidden())
+        self.assertTrue(w.low.isHidden())
+        self.assertTrue(w.high.isHidden())
+        self.assertTrue(w.hello.isHidden())
+        self.assertTrue(w.beep.isHidden())
+        self.assertTrue(w.ovp_enabled.isChecked())
+        self.assertFalse(w.ovp_enabled.isEnabled())
+        self.assertTrue(w.ocp.isHidden())
+        self.assertTrue(w.ocp_enabled.isEnabled())
+        self.assertIn("CC trip",w.ocp_enabled.text())
+        self.assertIn("60 V / 25 A",w.limits.text())
+        self.assertEqual(w.ovp_enabled.text(), "OVP, V")
+        self.assertEqual(w.output_heading.getItemPosition(w.output_heading.indexOf(w.limits)), (0, 1, 1, 2))
+        self.assertEqual(w.protection_grid.getItemPosition(w.protection_grid.indexOf(w.ocp_enabled))[:2], (2, 1))
+        w._collapse_protection(False)
+        for width in (980, 850):
+            w.resize(width, 700)
+            QTest.qWait(40)
+            self.assertEqual(w.width(), width)
+            title = w.output_heading.itemAtPosition(0, 0).widget()
+            self.assertLessEqual(abs(title.mapTo(w, title.rect().center()).y() -
+                                     w.limits.mapTo(w, w.limits.rect().center()).y()), 3)
+            self.assertLess(w.limits.mapTo(w, w.limits.rect().topLeft()).x() -
+                            title.mapTo(w, title.rect().topRight()).x(), 24)
+            self.assertLessEqual(abs(w.ocp_enabled.mapTo(w, w.ocp_enabled.rect().center()).y() -
+                                     w.ovp.mapTo(w, w.ovp.rect().center()).y()), 3)
+        self.field(w.voltage,"10")
+        self.field(w.current,"0.5")
+        self.click(w.apply)
+        self.wait(lambda: s.snapshot.state.voltage_setpoint==10 and not s.snapshot.verification_pending and not w._draft_dirty)
+        self.click(w.power_button)
+        self.wait(lambda: s.snapshot.state.output_enabled and not s.snapshot.verification_pending)
+        self.wait(lambda: s.recording.status()[1]>1)
+        self.assertFalse(serial.snapshot.state.output_enabled)
+        self.assertNotRegex(Path(w.plot._suggested_path(".csv")).name, r'[<>:"/\\|?*]')
+
+        self.wait(w.power_button.isEnabled)
+        self.click(w.power_button)
+        self.wait(lambda: not s.snapshot.state.output_enabled and not s.snapshot.verification_pending)
+        with TemporaryDirectory() as folder:
+            path=Path(folder)/"network.csv"
+            w.plot.stop()
+            w.plot.save_csv(path)
+            self.assertIn(endpoint,path.read_text(encoding="utf-8-sig"))
+        self.select("COM35")
+        self.assertTrue(w.memory_card.isVisible())
+        self.assertTrue(w.low.isVisible())
+        self.assertTrue(w.hello.isVisible())
+        self.assertTrue(w.ovp_enabled.isEnabled())
+        self.assertEqual(w.ocp_enabled.text(),"OCP, A")
+        self.assertEqual(w.output_heading.getItemPosition(w.output_heading.indexOf(w.limits)), (1, 1, 1, 2))
+        self.assertEqual(w.protection_grid.getItemPosition(w.protection_grid.indexOf(w.ocp_enabled))[:2], (1, 1))
+        self.select(endpoint)
+        self.assertEqual(w.protection_grid.getItemPosition(w.protection_grid.indexOf(w.ocp_enabled))[:2], (2, 1))
+
+    def test_disconnect_follows_selected_card_and_matching_interface(self):
+        w = self.window
+        self.ready("COM35")
+        self.ready("COM37")
+        serial = self.manager.get("COM35")
+        other_serial = self.manager.get("COM37")
+        self.select("COM35")
+        self.assertIsNone(w.ports.currentData())
+        self.assertTrue(w.disconnect_button.isEnabled())
+        w.interface_selector.setCurrentIndex(w.interface_selector.findData("Ethernet"))
+        self.assertFalse(w.disconnect_button.isEnabled())
+        w.ethernet_host.setText("192.0.2.1")
+        w._identify_ethernet()  # diagnostic helper (not exposed in toolbar)
+        self.wait(lambda: w._ethernet_future is None)
+        self.assertFalse(w.disconnect_button.isEnabled())
+        w.disconnect_selected()
+        self.assertEqual(serial.snapshot.status, SessionStatus.READY)
+        self.click(w.ethernet_connect_button)
+        endpoint = "TCP://192.0.2.1:5025"
+        self.wait(lambda: endpoint in w._device_ports)
+        net = self.manager.get(endpoint)
+        self.select("COM35")
+        self.assertEqual(w.connection_interface, "RS-232")
+        self.assertTrue(w.disconnect_button.isEnabled())
+        self.assertEqual(net.snapshot.status, SessionStatus.READY)
+        self.select(endpoint)
+        self.assertTrue(w.disconnect_button.isEnabled())
+        for host, port in (("192.0.2.2", 5025), ("192.0.2.1", 5026), ("invalid", 5025)):
+            w.ethernet_host.setText(host)
+            w.ethernet_port.setValue(port)
+            # The address fields are for Connect/Identify, not Disconnect.
+            self.assertTrue(w.disconnect_button.isEnabled())
+        w.interface_selector.setCurrentIndex(w.interface_selector.findData("RS-232"))
+        self.assertFalse(w.disconnect_button.isEnabled())
+        w.disconnect_selected()
+        self.assertEqual(net.snapshot.status, SessionStatus.READY)
+        self.select("COM35")
+        self.assertTrue(w.disconnect_button.isEnabled())
+        self.click(w.disconnect_button)
+        self.wait(lambda: not serial.alive and "COM35" not in w._device_ports)
+        self.assertEqual(other_serial.snapshot.status, SessionStatus.READY)
+        self.assertEqual(net.snapshot.status, SessionStatus.READY)
+        self.select(endpoint)
+        self.assertEqual(w.connection_interface, "Ethernet")
+        self.assertEqual(w.ethernet_host.text(), "192.0.2.1")
+        self.assertTrue(w.disconnect_button.isEnabled())
+        self.click(w.disconnect_button)
+        self.wait(lambda: not net.alive and endpoint not in w._device_ports)
+        self.assertEqual(other_serial.snapshot.status, SessionStatus.READY)
+        self.assertFalse(w.disconnect_button.isEnabled())  # only serial card remains
+        count = other_serial.snapshot.samples
+        self.wait(lambda: other_serial.snapshot.samples > count)
+
+    def test_two_ethernet_sessions_same_address_different_ports(self):
+        w = self.window
+        w.interface_selector.setCurrentIndex(w.interface_selector.findData("Ethernet"))
+        w.ethernet_host.setText("192.0.2.1")
+        for port in (5025, 5026):
+            w.ethernet_port.setValue(port)
+            self.assertTrue(w.ethernet_connect_button.isEnabled())
+            self.click(w.ethernet_connect_button)
+            key = f"TCP://192.0.2.1:{port}"
+            self.wait(lambda: key in w._device_ports)
+        a = self.manager.get("TCP://192.0.2.1:5025")
+        b = self.manager.get("TCP://192.0.2.1:5026")
+        self.select(a.snapshot.port)
+        self.assertTrue(w.disconnect_button.isEnabled())
+        self.assertEqual(w.ethernet_port.value(), 5025)
+        self.click(w.disconnect_button)
+        self.wait(lambda: not a.alive and a.snapshot.port not in w._device_ports)
+        self.assertEqual(b.snapshot.status, SessionStatus.READY)
+        self.assertTrue(w.disconnect_button.isEnabled())  # remaining selected LAN card
+        self.assertTrue(w.ethernet_connect_button.isEnabled())  # toolbar on now-free 5025
+        w.ethernet_port.setValue(5025)
+        self.assertTrue(w.disconnect_button.isEnabled())
+        self.assertTrue(w.ethernet_connect_button.isEnabled())  # 5025 now free
+        self.click(w.disconnect_button)
+        self.wait(lambda: not b.alive and w.devices.count() == 0)
+        self.assertFalse(w.disconnect_button.isEnabled())
+
+    def test_ethernet_endpoint_persistence_without_autoconnection(self):
+        with TemporaryDirectory() as folder:
+            ini = str(Path(folder) / "settings.ini")
+            for demo, expected, new in (
+                (True, ("", 5025), ("192.0.2.1", 5026)),
+                (False, ("", 5025), ("2001:db8::1", 5030)),
+                (True, ("192.0.2.1", 5026), ("192.0.2.2", 5027)),
+                (False, ("2001:db8::1", 5030), ("2001:db8::2", 5031)),
+            ):
+                manager = DeviceManager(transport_factory=RecordingDemo)
+                settings = QSettings(ini, QSettings.Format.IniFormat)
+                settings.setValue("log_to_file", False)
+                w = MainWindow(manager, lambda: DEMO_PORTS, demo=demo, theme_settings=settings)
+                try:
+                    w.show()
+                    w.interface_selector.setCurrentIndex(w.interface_selector.findData("Ethernet"))
+                    self.assertEqual((w.ethernet_host.text(), w.ethernet_port.value()), expected)
+                    self.assertFalse(w.disconnect_button.isEnabled())
+                    w.ethernet_host.setText(new[0])
+                    w.ethernet_port.setValue(new[1])
+                    self.assertEqual(manager.snapshots(), ())
+                    self.assertIsNone(w._ethernet_future)
+                finally:
+                    w.close()
+                    manager.close()
+                    w.deleteLater()
+                    QTest.qWait(20)
+
+    def test_profile_presentation_and_existing_device_switching(self):
+        self.ready("COM35")
+        w = self.window
+        w._collapse_protection(False)
+        existing = self.manager.get("COM35").snapshot.profile
+        self.assertTrue(w.memory_card.isVisible())
+        self.assertTrue(w.low.isVisible())
+        self.assertTrue(w.hello.isVisible())
+        self.assertTrue(w.beep.isVisible())
+        self.assertEqual(w.ocp.text(), "N/A")
+        self.assertFalse(w.ocp.isEnabled())
+        # Exercise pure presentation on a future profile, never connect it.
+        future = replace(existing, model="UI_FIXTURE",
+            channels=(OutputChannelProfile("1", (RangeLimits("FIXED", 28, 2),)),),
+            capabilities=replace(existing.capabilities, memory_slots=0,
+                memory_names=False, display_text=False, beep=False, ovp=False, ocp=False))
+        before = tuple(self.created["COM35"].commands)
+        w._apply_profile_capabilities(future)
+        for widget in (w.memory_card, w.low, w.high, w.range_label, w.hello, w.beep,
+                       w.hardware_heading, w.ovp, w.ocp, w.protection_set, w.protection_get):
+            self.assertTrue(widget.isHidden())
+        self.assertTrue(w.software_heading.isVisible())
+        self.assertTrue(w.cc_timeout.isVisible())
+        w._apply_profile_capabilities(existing)
+        # No setting commands may be emitted by capability presentation.
+        self.assertFalse(any(x.startswith(("APPL ", "VOLT ", "CURR ", "OUTP ", "*RCL", "*SAV"))
+                             for x in self.created["COM35"].commands[len(before):]))
+        self.ready("COM37")
+        self.assertTrue(w.memory_card.isVisible())
+        self.assertTrue(w.low.isVisible())
+        self.assertTrue(w.hello.isVisible())
+        self.assertTrue(w.ocp.isEnabled())
+        self.select("COM35")
+        self.assertFalse(w.ocp.isEnabled())
+        self.assertEqual(w.ocp.text(), "N/A")
+        self.assertEqual(w._presentation_profile, existing)
 
     def test_get_and_compact_protection_controls(self):
         self.ready("COM35")
@@ -506,6 +1029,8 @@ class GuiTests(unittest.TestCase):
         self.assertFalse(w.read_memory.isEnabled())
         self.assertEqual(w.voltage.text(), "5")
         self.assertIsNone(w.ports.currentData())
+        self.assertFalse(w.connect_button.isEnabled())
+        self.assertTrue(w.disconnect_button.isEnabled())
         for instrument in self.created.values():
             self.assertFalse(any(c.startswith(("*RCL ", "*SAV ", "OUTP ")) for c in instrument.commands))
 

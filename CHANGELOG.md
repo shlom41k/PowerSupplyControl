@@ -5,11 +5,45 @@ All notable changes to **PowerSupplyControl** are documented in this file.
 Public releases use Semantic Versioning (MAJOR.MINOR.PATCH). The stage numbers
 below identify internal development milestones, not public release versions.
 
-## [Unreleased]
+## [1.1.0] - 2026-12-21
+
+### Added
+
+- Universal connection panel and capability-adaptive GUI.
+- Raw TCP Ethernet control for all 24 registered N5700 models
+  (N5741A–N5752A and N5761A–N5772A), available without a launch flag.
+  Bench-tested on N5767A; the remaining models have simulated profile,
+  identification and limit checks and await individual hardware testing.
+- Persistent user-defined instrument names and last entered Ethernet address/port.
+- Configurable UNR software protection with per-instrument persistence:
+  enable, startup timeout (default 500 ms) and retry delay (default 20 ms).
+- Simulator coverage for serial and Ethernet together in the frozen-app smoke test.
+
+### Changed
+
+- Refined N5700 identification and verified startup settling; optimized
+  SCPI enable preflight without removing protection and output checks.
+- Connect handles identification automatically; Devices selection synchronizes
+  the interface and Ethernet endpoint; Disconnect targets the selected matching
+  device. Removed the separate Identify button and experimental modal.
+- Protection layout: separators in both serial and Ethernet device panels,
+  balanced spacing around N5700 UNR controls, compact grouped actions.
+- Connection cards wrap long TCP/model headings and remain within the sidebar.
+  Ready-list cards are fully populated before insertion and drawing is clipped
+  to the item rectangle.
+- Central version set to 1.1.0. Existing Windows GitLab CI workflow retained,
+  with source tests and simulator smoke coverage extended.
+
+### Compatibility
+
+- Existing serial operation, CSV formats, user settings and daily JSONL logs
+  retained. The former experimental launch flag is accepted but no longer
+  required. N5700 memory recall and automatic hardware trip clearing remain
+  unavailable; UART remains reserved.
 
 ## [1.0.0] - 2026-12-19
 
-First release prepared from Stage 6.5.5; Windows GitLab CI verification pending.
+First release prepared from Stage 6.5.5; Windows GitLab CI and local EXE startup verified by the owner.
 
 ### Added
 

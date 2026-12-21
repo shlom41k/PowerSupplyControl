@@ -36,7 +36,7 @@ build_windows:
       & $py -m pip install -r requirements-build.txt
       if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-      # Use a consistent virtual monitor for offscreen Qt tests.
+      # Configure offscreen Qt tests.
       $env:QT_QPA_PLATFORM = 'offscreen:configfile=ci/offscreen-screen.json'
       $env:QT_FORCE_STDERR_LOGGING = '1'
       $env:QT_QPA_FONTDIR = Join-Path $PWD 'ci\fonts'
@@ -46,7 +46,8 @@ build_windows:
       & $py build.py
       if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-      # Run the actual frozen GUI against demo instruments only. No real COM ports.
+      # Run the actual frozen GUI against isolated RS-232 and Ethernet simulators.
+      # No physical COM ports or TCP sockets are opened.
       $env:QT_QPA_PLATFORM = 'offscreen'
       $exe = (Resolve-Path 'dist\PowerSupplyControl.exe').Path
       $process = Start-Process -FilePath $exe -ArgumentList '--smoke-test' -PassThru

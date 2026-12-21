@@ -13,7 +13,8 @@ import os
 import re
 
 from .activity_log import ActivityLog
-from .discovery import open_identified_device
+from .discovery import open_identified_device, open_ethernet_identified_device
+from .device_names import normalize_name
 from .drivers.base import (
     ControlRejected, DeviceState, MemorySlotInfo,
     OutputRange, PowerSupplyDriver, RegulationMode, CommandVerificationError, RecalledSettings,
@@ -21,12 +22,13 @@ from .drivers.base import (
 from .drivers.factory import create_driver
 from .identity import DeviceIdentity
 from .memory import ConfigurationObservation, RecalledSlot, list_memory, recall_slots
-from .protection import CCMonitor, HardwareProtection, ProtectionStatus, validate_timeout
+from .protection import CCMonitor, HardwareProtection, ProtectionStatus, UNRPolicy, validate_timeout
 from .progress import MemoryProgress, ReadingProgress
 from .recording import Recording
 from .registry import DeviceProfile, DeviceRegistry
 from .state_reader import acquire_state
-from .transport.base import Transport
+from .transport.base import Transport, ConnectionInterface
+from .transport.ethernet_transport import EthernetSettings, EthernetTransport
 from .transport.serial_transport import SerialSettings, SerialTransport
 
 
@@ -79,6 +81,12 @@ class SessionSnapshot:
     full_state_timestamp: datetime | None = None
     protection: ProtectionStatus | None = None
     verification_pending: bool = False
+    alias: str | None = None
+    interface: ConnectionInterface = ConnectionInterface.RS232
+
+    @property
+    def device_name(self) -> str | None:
+        return self.alias or (self.identity.model if self.identity else None)
 
     @property
     def state_is_current(self) -> bool:
@@ -101,6 +109,20 @@ def canonical_port(port: str) -> str:
             raise ValueError("COM port number must be positive.")
         return f"COM{number}"
     return os.path.realpath(port) if os.path.isabs(port) else port
+
+
+@dataclass(frozen=True, slots=True)
+class NetworkSessionSettings:
+    """Compatibility session key separate from the numeric TCP port."""
+    network: EthernetSettings
+
+    @property
+    def port(self):
+        return f"TCP://{self.network.endpoint}"
+
+    @property
+    def timeout(self):
+        return self.network.timeout
 
 
 @dataclass(slots=True)
@@ -135,15 +157,19 @@ class DeviceSession:
     not block or call join(). At most one user command is outstanding per device.
     """
 
-    def __init__(self, settings: SerialSettings, registry: DeviceRegistry,
-                 transport_factory: Callable[[SerialSettings], Transport],
+    def __init__(self, settings: SerialSettings | NetworkSessionSettings, registry: DeviceRegistry,
+                 transport_factory: Callable[..., Transport],
                  *, poll_interval: float, display: bool, refresh_on_connect: bool = False,
                  poll_mode: PollingMode = PollingMode.SLOW, activity_log: ActivityLog | None = None,
-                 protect: bool = False, previous_protection: ProtectionStatus | None = None):
+                 protect: bool = False, previous_protection: ProtectionStatus | None = None,
+                 name_lookup: Callable[[DeviceIdentity, str], str | None] | None = None,
+                 unr_lookup: Callable[[DeviceIdentity, str], UNRPolicy] | None = None):
         self.settings = settings
         self.activity_log = activity_log
         self.session_id = uuid4().hex
         self._registry = registry
+        self._name_lookup = name_lookup
+        self._unr_lookup = unr_lookup
         self._transport_factory = transport_factory
         self._poll_mode = PollingMode(poll_mode)
         self._interval = validate_poll_interval(poll_interval, self._poll_mode)
@@ -152,7 +178,8 @@ class DeviceSession:
         self._condition = Condition(RLock())
         self.recording = Recording(gap_seconds=max(5.0, poll_interval*3))
         self._snapshot = SessionSnapshot(settings.port, SessionStatus.CONNECTING,
-                                         operation="Connect")
+                                         operation="Connect", interface=ConnectionInterface.ETHERNET
+                                         if isinstance(settings, NetworkSessionSettings) else ConnectionInterface.RS232)
         self._protect = protect
         self._cc_monitor = CCMonitor()
         if protect:
@@ -186,19 +213,36 @@ class DeviceSession:
 
     def _log(self, event, **fields):
         if self.activity_log is not None:
-            identity = self._snapshot.identity
+            snapshot = self._snapshot
             self.activity_log.emit(event, port=self.settings.port,
-                                   model=identity.model if identity else None,
+                                   model=snapshot.identity.model if snapshot.identity else None,
+                                   device_name=snapshot.device_name, interface=snapshot.interface.value,
                                    session_id=self.session_id, **fields)
+
+    def set_alias(self, alias: str | None) -> None:
+        """Change local metadata only; do not queue or send a SCPI operation."""
+        alias = normalize_name(alias)
+        with self._condition:
+            before = self._snapshot
+            if before.status != SessionStatus.READY or before.identity is None:
+                raise SessionUnavailable("The instrument is no longer connected.")
+            if before.alias != alias:
+                self._publish(alias=alias)
+                self._log("device_renamed", previous_name=before.device_name,
+                          previous_alias=before.alias, alias=alias)
 
     def _log_context(self, event="session_context"):
         with self._condition:
             s = self._snapshot
+            connection = ({"host": self.settings.network.host, "tcp_port": self.settings.network.port}
+                          if isinstance(self.settings, NetworkSessionSettings) else
+                          {"baudrate": self.settings.baudrate,
+                           "framing": f"{self.settings.bytesize}{self.settings.parity}{self.settings.stopbits}",
+                           "dsrdtr": self.settings.dsrdtr})
             self._log(event, status=s.status.value,
                       identity=asdict(s.identity) if s.identity else None,
-                      baudrate=self.settings.baudrate, framing=f"{self.settings.bytesize}{self.settings.parity}{self.settings.stopbits}",
                       polling_mode=self._poll_mode.value, polling_delay_ms=self._interval * 1000,
-                      response_timeout_s=self.settings.timeout, dsrdtr=self.settings.dsrdtr,
+                      response_timeout_s=self.settings.timeout, **connection,
                       refresh_on_connect=self._refresh_on_connect,
                       protection=asdict(s.protection) if s.protection else None)
 
@@ -411,6 +455,8 @@ class DeviceSession:
         event_id = self._active_trip_event
         self._update_protection(trip_reason=reason, off_verified=False)
         self._log("protection_trip", reason=reason, output_enabled=state.output_enabled,
+                  condition_register=state.condition_register,
+                  faults=state.faults, regulation_mode=state.regulation_mode.value,
                   voltage_v=state.measured_voltage if fresh else None,
                   current_a=state.measured_current if fresh else None)
         # Preserve the last genuinely acquired energized sample before OFF.
@@ -434,14 +480,16 @@ class DeviceSession:
             self._log("protection_shutdown", output_off_verified=False, error=str(exc))
             raise RuntimeError(f"TRIPPED: {reason}; output OFF NOT confirmed: {exc}") from exc
         try:
-            d.beep()
+            if d.profile.capabilities.beep:
+                d.beep()
         except Exception as exc:
             self._log("protection_beep_error", error=str(exc))
             # A failed serial command may leave an uncertain stream; fail closed.
             raise
         return after
 
-    def set_software_protection(self, *, enabled: bool, timeout_ms: int) -> Future:
+    def set_software_protection(self, *, enabled: bool, timeout_ms: int,
+                                unr_policy: UNRPolicy | None = None) -> Future:
         validate_timeout(timeout_ms)
         if not self._protect:
             raise ControlRejected("Protection not enabled for this session.")
@@ -452,11 +500,20 @@ class DeviceSession:
             if self.snapshot.protection.trip_reason:
                 raise ControlRejected("Reset trip before changing CC settings.")
             policy = self.snapshot.protection
-            self._update_protection(cc_enabled=enabled, cc_timeout_ms=timeout_ms)
+            changes = {"cc_enabled": enabled, "cc_timeout_ms": timeout_ms}
+            if unr_policy is not None:
+                if not hasattr(d, "apply_unr_policy") or not isinstance(unr_policy, UNRPolicy):
+                    raise ControlRejected("UNR settings are unsupported by this instrument.")
+                if state.output_enabled and unr_policy != policy.unr_policy:
+                    raise ControlRejected("Switch output OFF before changing UNR protection.")
+                d.apply_unr_policy(unr_policy)
+                changes["unr_policy"] = unr_policy
+            self._update_protection(**changes)
             if (policy.cc_enabled, policy.cc_timeout_ms) != (enabled, timeout_ms):
                 self._cc_monitor.reset()
             return _Result(value=state, refresh_now=True)
-        return self._submit("Set CC protection", run, parameters={"enabled": enabled, "timeout_ms": timeout_ms})
+        return self._submit("Set CC protection", run, parameters={"enabled": enabled, "timeout_ms": timeout_ms,
+                                                               "unr_policy": asdict(unr_policy) if unr_policy else None})
 
     def set_hardware_protection(self, hardware: HardwareProtection, *, auto_thresholds: bool) -> Future:
         if not self._protect:
@@ -571,7 +628,17 @@ class DeviceSession:
                 p.hardware.check_setpoints(before.voltage_setpoint, before.current_limit)
                 if before.output_enabled:
                     return _Result(value=before)
-                state = d.switch_output_quick(True, before)
+                try:
+                    state = d.switch_output_quick(True, before)
+                finally:
+                    # N5700 startup trace is status-only, captured from
+                    # existing queries; do not issue extra SCPI requests.
+                    trace = getattr(d, "last_enable_trace", ())
+                    if trace:
+                        self._log("output_enable_trace", samples=trace,
+                                  preflight_ms=d.last_enable_preflight_ms,
+                                  retry_budget_ms=d.startup_settle_seconds * 1000,
+                                  unr_policy=asdict(d.unr_policy))
                 return _Result(value=state, state=state, partial=True, verify_after="all")
             return self._state_result(d.set_output_state(
                 enabled, expected_voltage=expected_voltage,
@@ -640,6 +707,8 @@ class DeviceSession:
         return self._submit("Recall slots", run, parameters={"slots": selected})
 
     def _scan_configurations(self, d: PowerSupplyDriver, *, display: bool) -> _Result:
+        if not d.profile.capabilities.has_memory:
+            raise ControlRejected("Saved configurations are not supported for this driver.")
         slots = tuple(range(1, d.profile.memory_locations + 1))
         self._forget_observations(slots)
 
@@ -976,14 +1045,25 @@ class DeviceSession:
             with self._condition:
                 if self._stop:
                     return
-            with open_identified_device(transport, self._registry) as device:
-                self._publish(identity=device.identity, profile=device.profile)
+            discovery = (open_ethernet_identified_device(transport, self._registry)
+                         if isinstance(self.settings, NetworkSessionSettings)
+                         else open_identified_device(transport, self._registry))
+            with discovery as device:
+                alias = (self._name_lookup(device.identity, self.settings.port)
+                         if self._name_lookup is not None else None)
+                self._publish(identity=device.identity, profile=device.profile,
+                              alias=normalize_name(alias))
                 with self._condition:
                     if self._stop:
                         return
                 try:
                     driver = create_driver(transport, device.profile)
                     driver.monitor_protection = self._protect
+                    if hasattr(driver, "apply_unr_policy"):
+                        policy = (self._unr_lookup(device.identity, self.settings.port)
+                                  if self._unr_lookup is not None else UNRPolicy())
+                        driver.apply_unr_policy(policy)
+                        self._update_protection(unr_policy=policy)
                     self._initialise(driver)
                     self._process(driver)
                 except Exception as exc:
@@ -1036,9 +1116,11 @@ class DeviceManager:
 
     def __init__(self, *, registry: DeviceRegistry | None = None,
                  transport_factory: Callable[[SerialSettings], Transport] = SerialTransport,
+                 ethernet_transport_factory: Callable[[EthernetSettings], Transport] = EthernetTransport,
                  poll_interval: float = 1.0, poll_mode: PollingMode = PollingMode.SLOW):
         self._registry = registry or DeviceRegistry()
         self._transport_factory = transport_factory
+        self._ethernet_transport_factory = ethernet_transport_factory
         self._poll_mode = PollingMode(poll_mode)
         self._interval = validate_poll_interval(poll_interval, self._poll_mode)
         self._lock = RLock()
@@ -1069,13 +1151,28 @@ class DeviceManager:
     def poll_mode(self) -> PollingMode:
         return self._poll_mode
 
-    def connect(self, settings: SerialSettings, *, allow_remote: bool = False,
+    def connect(self, settings: SerialSettings | EthernetSettings, *, allow_remote: bool = False,
                 display: bool = True, refresh_on_connect: bool = False,
                 poll_interval: float | None = None,
-                poll_mode: PollingMode | None = None, protect: bool = False) -> DeviceSession:
+                poll_mode: PollingMode | None = None, protect: bool = False,
+                name_lookup: Callable[[DeviceIdentity, str], str | None] | None = None,
+                unr_lookup: Callable[[DeviceIdentity, str], UNRPolicy] | None = None,
+                allow_experimental: bool = False,  # compatibility; supported N5700 enabled normally
+                ethernet_transport_factory: Callable[[EthernetSettings], Transport] | None = None) -> DeviceSession:
         if allow_remote is not True:
             raise ControlRejected("Connection requires permission to switch REMOTE/LOCAL mode.")
-        port = canonical_port(settings.port)
+        if isinstance(settings, EthernetSettings):
+            if protect is not True:
+                raise ControlRejected("Ethernet control requires protection monitoring.")
+            session_settings = NetworkSessionSettings(settings)
+            port = session_settings.port
+            factory = ethernet_transport_factory or self._ethernet_transport_factory
+            transport_factory = lambda wrapped: factory(wrapped.network)
+            display = refresh_on_connect = False
+        else:
+            port = canonical_port(settings.port)
+            session_settings = replace(settings, port=port)
+            transport_factory = self._transport_factory
         mode = self._poll_mode if poll_mode is None else PollingMode(poll_mode)
         interval = validate_poll_interval(self._interval if poll_interval is None else poll_interval, mode)
         with self._lock:
@@ -1084,11 +1181,12 @@ class DeviceManager:
             previous = self._sessions.get(port)
             if previous is not None and previous.alive:
                 raise SessionUnavailable(f"{port}: a session already owns this port.")
-            session = DeviceSession(replace(settings, port=port), self._registry,
-                                    self._transport_factory, poll_interval=interval, poll_mode=mode,
+            session = DeviceSession(session_settings, self._registry,
+                                    transport_factory, poll_interval=interval, poll_mode=mode,
                                     display=display, refresh_on_connect=refresh_on_connect,
                                     activity_log=self.activity_log, protect=protect,
-                                    previous_protection=previous.snapshot.protection if previous is not None else None)
+                                    previous_protection=previous.snapshot.protection if previous is not None else None,
+                                    name_lookup=name_lookup, unr_lookup=unr_lookup)
             self._sessions[port] = session
             session._start()
             return session

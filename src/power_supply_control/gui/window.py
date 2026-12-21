@@ -1,27 +1,33 @@
 """Qt presentation layer. The DeviceManager remains the only serial I/O owner."""
 from concurrent.futures import Future
-from dataclasses import dataclass, replace
+from dataclasses import asdict, dataclass, replace
+from threading import Thread
 from datetime import datetime, timezone
 from math import isfinite
 from pathlib import Path
 import sys
 
-from PySide6.QtCore import QSize, Qt, QTimer
+from PySide6.QtCore import QSize, Qt, QTimer, QSettings
 from PySide6.QtWidgets import (
     QBoxLayout, QButtonGroup, QRadioButton, QCheckBox, QComboBox, QDialog, QDialogButtonBox, QDoubleSpinBox, QFormLayout,
     QFrame, QGridLayout, QHBoxLayout, QLabel, QLineEdit, QListWidget, QListWidgetItem,
     QApplication, QMainWindow, QMessageBox, QProgressBar, QPushButton, QScrollArea, QSizePolicy,
-    QStackedWidget, QVBoxLayout, QWidget, QToolButton, QSpinBox,
+    QStackedWidget, QVBoxLayout, QWidget, QToolButton, QSpinBox, QMenu, QInputDialog,
 )
 
 from ..drivers.base import OutputRange, RegulationMode
-from ..protection import HardwareProtection
-from ..sessions import (DeviceManager, SessionSnapshot, SessionStatus, PollingMode,
+from ..device_names import DeviceNames, normalize_name, usable_serial, instrument_key, MAX_NAME_LENGTH
+from ..protection import HardwareProtection, UNRPolicy, UNRPolicies
+from ..sessions import (DeviceManager, SessionSnapshot, SessionStatus, SessionUnavailable, PollingMode,
                         FAST_DELAYS_MS, SLOW_DELAYS_MS, canonical_port)
+from ..transport.base import ConnectionInterface
+from ..transport.ethernet_transport import EthernetSettings
+from ..ethernet_probe import identify_ethernet, identify_demo_ethernet
+from .demo_n5700 import DemoN5700Transport
 from ..transport.serial_transport import SerialSettings, list_ports
 from .plot import GraphPanel, ArchiveDialog
 from .theme import set_property, apply_theme, current_theme
-from .widgets import (CONFIG_ROLE, DEVICE_ROLE, TRIP_ROLE, ConfigurationCombo, DeviceCardDelegate,
+from .widgets import (CONFIG_ROLE, DEVICE_ROLE, TRIP_ROLE, ALIAS_ROLE, ConfigurationCombo, DeviceCardDelegate,
                       ElidedLabel, MetricLabel, OutputIndicator, PowerButton, compact_button, action_icon)
 
 
@@ -158,8 +164,14 @@ class ConnectionCard(QFrame):
         box = QVBoxLayout(self)
         box.setContentsMargins(10, 9, 10, 9)
         box.setSpacing(5)
-        self.title = label(port, "section")
+        # The TCP endpoint plus the identified model can exceed the sidebar
+        # width. QScrollArea's hidden horizontal bar does not constrain a
+        # child's minimum width, so let both labels shrink and wrap instead.
+        self.title = label(port, "section", True)
         self.detail = label("", "muted", True)
+        for field in (self.title, self.detail):
+            field.setMinimumWidth(0)
+            field.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         self.bar = QProgressBar()
         self.bar.setRange(0, 100)
         self.bar.setTextVisible(True)
@@ -206,14 +218,30 @@ class MainWindow(QMainWindow):
     MAX_AGE_SECONDS = 10.0
     DEFAULT_WIDTH = 980
     DEFAULT_HEIGHT = 700
+    SUPPORTED_INTERFACES = frozenset({ConnectionInterface.RS232, ConnectionInterface.ETHERNET})
 
     def __init__(self, manager: DeviceManager | None = None, port_provider=list_ports,
-                 *, demo=False, parent=None, theme_settings=None, log_directory=None):
+                 *, demo=False, parent=None, theme_settings=None, log_directory=None,
+                 ethernet_probe=None, experimental_n5700=False):
         super().__init__(parent)
         self.manager = manager or DeviceManager()
         self.port_provider = port_provider
         self.demo = demo
+        self._ethernet_probe = ethernet_probe or (identify_demo_ethernet if demo else identify_ethernet)
+        self._ethernet_future = None
+        self._ethernet_endpoint = None
+        self._ethernet_result_visible = False
         self.theme_settings = theme_settings
+        # Separate simulator names from real bench instruments even if the
+        # model and COM port happen to match.
+        self._names_settings_key = "demo_device_names" if demo else "device_names"
+        self.device_names = DeviceNames(
+            theme_settings.value(self._names_settings_key, "", type=str)
+            if theme_settings is not None else "")
+        self._unr_settings_key = "demo_unr_policies" if demo else "unr_policies"
+        self.unr_policies = UNRPolicies(
+            theme_settings.value(self._unr_settings_key, "", type=str)
+            if theme_settings is not None else "")
         self.log_directory = Path(log_directory).absolute() if log_directory is not None else default_log_directory()
         self._logging_requested = (theme_settings.value("log_to_file", True, type=bool)
                                    if theme_settings is not None else True)
@@ -234,6 +262,7 @@ class MainWindow(QMainWindow):
         self._cc_dirty = False
         self._last_trip = {}
         self._memory_key = None
+        self._presentation_profile = None
         self._archives = {}
         self._archive_dialog = None
         self._pending = {}
@@ -296,29 +325,73 @@ class MainWindow(QMainWindow):
         self.auto_refresh_warning = label("⚠", "warning")
         self.auto_refresh_warning.setToolTip(self.auto_refresh.toolTip())
         title_row.addWidget(self.auto_refresh_warning)
-        self.auto_refresh.toggled.connect(self.auto_refresh_warning.setVisible)
+        self.auto_refresh.toggled.connect(lambda checked: self.auto_refresh_warning.setVisible(
+            checked and self.connection_interface == ConnectionInterface.RS232))
         title_row.addSpacing(12)
         self.connection_count = label("0 devices connected", "muted")
         title_row.addWidget(self.connection_count)
         top.addLayout(title_row)
         actions = QHBoxLayout()
-        actions.addWidget(label("COM port", "muted"))
+        self.interface_selector = QComboBox()
+        self.interface_selector.setObjectName("interfaceSelector")
+        self.interface_selector.setAccessibleName("Connection interface")
+        for interface in ConnectionInterface:
+            self.interface_selector.addItem(interface.value, interface.value)
+            idx = self.interface_selector.count() - 1
+            item = self.interface_selector.model().item(idx)
+            item.setEnabled(interface in self.SUPPORTED_INTERFACES)
+        self.interface_selector.setCurrentIndex(
+            self.interface_selector.findData(ConnectionInterface.RS232.value))
+        self.interface_selector.currentIndexChanged.connect(self._on_interface_changed)
+        actions.addWidget(self.interface_selector)
         self.ports = QComboBox()
+        self.ports.setAccessibleName("COM port")
         self.ports.setObjectName("portSelector")
         self.ports.setMinimumWidth(170)
         self.ports.setMaximumWidth(475)
         self.ports.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
         self.ports.setMinimumContentsLength(16)
         self.ports.currentIndexChanged.connect(self._update_connect_button)
+        self.ethernet_host = QLineEdit()
+        self.ethernet_host.setPlaceholderText("Instrument IP address")
+        self.ethernet_host.setAccessibleName("Instrument IP address")
+        self.ethernet_host.setMinimumWidth(150)
+        self.ethernet_host.setMaximumWidth(475)
+        self.ethernet_host.setMaxLength(64)
+        self._endpoint_settings_prefix = "demo_ethernet" if self.demo else "ethernet"
+        if self.theme_settings is not None:
+            self.ethernet_host.setText(self.theme_settings.value(
+                self._endpoint_settings_prefix + "_host", "", type=str))
+        self.ethernet_host.returnPressed.connect(self.connect_selected)
+        self.ethernet_port = QSpinBox()
+        self.ethernet_port.setRange(1, 65535)
+        try:
+            saved_port = (int(self.theme_settings.value(self._endpoint_settings_prefix + "_port", 5025))
+                          if self.theme_settings is not None else 5025)
+        except (TypeError, ValueError, OverflowError):
+            saved_port = 5025
+        self.ethernet_port.setValue(saved_port if 1 <= saved_port <= 65535 else 5025)
+        self.ethernet_port.setPrefix("Port ")
+        self.ethernet_port.setAccessibleName("SCPI TCP port")
+        self.ethernet_port.setFixedWidth(108)
+        self.ethernet_host.textChanged.connect(self._endpoint_changed)
+        self.ethernet_port.valueChanged.connect(self._endpoint_changed)
+        self.ethernet_host.hide()
+        self.ethernet_port.hide()
         self.connect_button = button("Connect", self.connect_selected, "primary")
+        self.ethernet_connect_button = button("Connect", self._connect_ethernet, "primary")
+        self.ethernet_connect_button.hide()
         self.refresh_button = button("Refresh", self.refresh_ports)
         self.disconnect_button = button("Disconnect", self.disconnect_selected)
         self.settings_button = button("Settings", self.open_settings)
         actions.addWidget(self.ports, 1)
+        actions.addWidget(self.ethernet_host, 1)
+        actions.addWidget(self.ethernet_port)
         actions.addWidget(self.refresh_button)
         actions.addWidget(self.settings_button)
         actions.addSpacing(18)
         actions.addWidget(self.connect_button)
+        actions.addWidget(self.ethernet_connect_button)
         actions.addWidget(self.disconnect_button)
         actions.addStretch()
         self.appearance = QWidget()
@@ -351,9 +424,13 @@ class MainWindow(QMainWindow):
         self.devices = QListWidget()
         self.devices.setObjectName("devicesList")
         self.devices.setItemDelegate(DeviceCardDelegate(self.devices))
+        self.devices.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.devices.setMouseTracking(True)
         self.devices.setFixedHeight(82)
-        self.devices.currentItemChanged.connect(self._selection_changed)
+        self.devices.currentItemChanged.connect(self._user_device_selection)
+        self.devices.itemClicked.connect(self._user_device_selection)
+        self.devices.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.devices.customContextMenuRequested.connect(self._device_menu)
         side.addWidget(self.devices)
         self.empty_devices = label("Connect an instrument using the COM port above.", "muted", True)
         side.addWidget(self.empty_devices)
@@ -373,6 +450,9 @@ class MainWindow(QMainWindow):
         self.task_layout = QVBoxLayout(task_body)
         self.task_layout.setContentsMargins(0, 0, 0, 0)
         self.task_layout.setSpacing(7)
+        self.ethernet_status = label("", "muted", True)
+        self.ethernet_status.hide()
+        self.task_layout.addWidget(self.ethernet_status)
         self.task_layout.addStretch()
         task_scroll.setWidget(task_body)
         self.task_scroll = task_scroll
@@ -402,7 +482,7 @@ class MainWindow(QMainWindow):
         empty_layout.addStretch()
         empty_title = label("No connected devices", "deviceTitle")
         empty_title.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        empty_hint = label("Select an available COM port and click Connect.", "muted", True)
+        self.empty_hint = empty_hint = label("Select a connection interface and available instrument, then click Connect.", "muted", True)
         empty_hint.setAlignment(Qt.AlignmentFlag.AlignCenter)
         empty_layout.addWidget(empty_title)
         empty_layout.addWidget(empty_hint)
@@ -465,7 +545,7 @@ class MainWindow(QMainWindow):
         out_row.setSpacing(4)
         left = QVBoxLayout()
         left.setSpacing(7)
-        heading = QGridLayout()
+        heading = self.output_heading = QGridLayout()
         heading.setHorizontalSpacing(4)
         heading.setVerticalSpacing(4)
         heading.addWidget(label("Output settings", "section"), 0, 0)
@@ -473,7 +553,8 @@ class MainWindow(QMainWindow):
         self.high = button("HIGH", lambda: self.change_range(OutputRange.HIGH))
         heading.addWidget(self.low, 0, 1)
         heading.addWidget(self.high, 0, 2)
-        heading.addWidget(label("Range", "muted"), 0, 3)
+        self.range_label = label("Range", "muted")
+        heading.addWidget(self.range_label, 0, 3)
         self.applied = label("Applied: —", "muted", True)
         self.applied.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         heading.addWidget(self.applied, 1, 0)
@@ -609,7 +690,7 @@ class MainWindow(QMainWindow):
         self.protection_summary = ElidedLabel()
         header.addWidget(self.protection_summary, 1)
         self.protection_badges = {}
-        for key in ("ovp", "ocp", "cc", "trip"):
+        for key in ("ovp", "ocp", "unr", "cc", "trip"):
             badge = QLabel()
             badge.setObjectName("protectionBadge")
             badge.setAlignment(Qt.AlignmentFlag.AlignCenter)
@@ -621,16 +702,18 @@ class MainWindow(QMainWindow):
         header.addWidget(self.reset_trip_button)
         layout.addLayout(header)
         self.protection_content = QWidget()
-        grid = QGridLayout(self.protection_content)
+        grid = self.protection_grid = QGridLayout(self.protection_content)
         grid.setContentsMargins(2, 0, 2, 0)
         grid.setHorizontalSpacing(6)
         grid.setVerticalSpacing(3)
-        grid.addWidget(label("Hardware protection", "section"), 0, 0, 1, 2)
+        self.hardware_heading = label("Hardware protection", "section")
+        grid.addWidget(self.hardware_heading, 0, 0, 1, 2)
         self.auto_thresholds = QCheckBox("Auto thresholds")
         self.auto_thresholds.setToolTip("Output Set calculates proposed thresholds only. Protection Set writes them to the instrument. "
                                         "This is not an independent maximum voltage/current for the load.")
         grid.addWidget(self.auto_thresholds, 0, 2, 1, 2)
-        grid.addWidget(label("Software protection", "section"), 0, 5, 1, 2)
+        self.software_heading = label("Software protection", "section")
+        grid.addWidget(self.software_heading, 0, 11, 1, 2)
         self.ovp_enabled = QCheckBox("OVP, V")
         self.ocp_enabled = QCheckBox("OCP, A")
         self.ovp = QLineEdit()
@@ -656,17 +739,46 @@ class MainWindow(QMainWindow):
         for control in (self.protection_set, self.protection_get):
             control.setFixedWidth(round(control.sizeHint().width() * 1.5))
         grid.addLayout(hardware_actions, 2, 2, 1, 2)
-        grid.setColumnStretch(4, 1)
+        self.protection_separator = QFrame()
+        self.protection_separator.setFrameShape(QFrame.Shape.VLine)
+        grid.addWidget(self.protection_separator, 0, 5, 3, 1)
+        self.unr_group = QWidget()
+        unr_layout = QGridLayout(self.unr_group)
+        unr_layout.setContentsMargins(0, 0, 0, 0)
+        unr_layout.setHorizontalSpacing(5)
+        unr_layout.setVerticalSpacing(3)
+        self.unr_enabled = QCheckBox("UNR Protection")
+        self.unr_enabled.setChecked(True)
+        unr_layout.addWidget(self.unr_enabled, 0, 0, 1, 2)
+        self.unr_timeout = QSpinBox()
+        self.unr_timeout.setRange(0, 5000)
+        self.unr_timeout.setValue(500)
+        self.unr_retry = QSpinBox()
+        self.unr_retry.setRange(1, 1000)
+        self.unr_retry.setValue(20)
+        for column, (title, control) in enumerate((("Timeout, ms", self.unr_timeout),
+                                                    ("Retry delay, ms", self.unr_retry))):
+            control.setFixedWidth(76)
+            unr_layout.addWidget(label(title), 1, column)
+            unr_layout.addWidget(control, 2, column)
+            control.valueChanged.connect(self._mark_cc_dirty)
+        self.unr_enabled.clicked.connect(self._mark_cc_dirty)
+        grid.addWidget(self.unr_group, 0, 7, 3, 1)
+        self.unr_separator = QFrame()
+        self.unr_separator.setFrameShape(QFrame.Shape.VLine)
+        grid.addWidget(self.unr_separator, 0, 9, 3, 1)
+        for column in (4, 6, 8, 10):
+            grid.setColumnStretch(column, 1)
         self.cc_enabled = QCheckBox("CC timeout, ms")
         self.cc_timeout = QSpinBox()
         self.cc_timeout.setRange(0, 600000)
         self.cc_timeout.setFixedWidth(100)
         self.cc_enabled.clicked.connect(self._mark_cc_dirty)
         self.cc_timeout.valueChanged.connect(self._mark_cc_dirty)
-        grid.addWidget(self.cc_enabled, 1, 5, 1, 2)
-        grid.addWidget(self.cc_timeout, 2, 5)
+        grid.addWidget(self.cc_enabled, 1, 11, 1, 2)
+        grid.addWidget(self.cc_timeout, 2, 11)
         self.cc_set = button("Set", self.set_cc_protection, "primary")
-        grid.addWidget(self.cc_set, 2, 6)
+        grid.addWidget(self.cc_set, 2, 12)
         self.cc_set.setFixedWidth(round(self.cc_set.sizeHint().width() * 1.5))
         timing_help = ("Sampled CC supervision: timeout starts at the first detected CC sample. "
                        "Physical shutdown time depends on serial polling and response latency.")
@@ -696,15 +808,23 @@ class MainWindow(QMainWindow):
 
     def _propose_thresholds(self, state, hw):
         """Edit GUI proposals only; no transport or session command."""
-        self.ovp.setText(fmt(max(1.0, state.voltage_setpoint + .5)))
+        session = self._session()
+        if session is not None and session.snapshot.profile.family == "N5700":
+            from ..drivers.keysight_n5700 import KeysightN5700Driver
+            minimum, maximum = KeysightN5700Driver.ovp_bounds[self._limits(session.snapshot)[0]]
+            # Round UP to millivolt precision to preserve the 5% requirement.
+            from math import ceil
+            self.ovp.setText(fmt(min(maximum, ceil(max(minimum, state.voltage_setpoint+.5,
+                                                       state.voltage_setpoint*1.05)*1000)/1000)))
+        else:
+            self.ovp.setText(fmt(max(1.0, state.voltage_setpoint + .5)))
         if hw.ocp_current is not None:
             self.ocp.setText(fmt(state.current_limit))
         self._protection_dirty = (
             float(self.ovp.text()) != hw.ovp_voltage
             or self.ovp_enabled.isChecked() != hw.ovp_enabled
-            or (hw.ocp_current is not None and (
-                float(self.ocp.text()) != hw.ocp_current
-                or self.ocp_enabled.isChecked() != hw.ocp_enabled)))
+            or self.ocp_enabled.isChecked() != hw.ocp_enabled
+            or (hw.ocp_current is not None and float(self.ocp.text()) != hw.ocp_current))
 
     def _mark_cc_dirty(self, *_):
         self._cc_dirty = True
@@ -712,44 +832,68 @@ class MainWindow(QMainWindow):
 
     def _render_protection(self, session, s):
         p = s.protection
+        cap = s.profile.capabilities
         hw = p.hardware if p else None
+        trip = p.trip_reason if p else None
         def badge(key, text, kind):
             widget = self.protection_badges[key]
             widget.setText(text)
             set_property(widget, "kind", kind)
 
-        if p is None or hw is None:
-            self.protection_summary.setText("Protection unavailable")
-            for key in ("ovp", "ocp", "cc"):
-                badge(key, key.upper() + " ?", "off")
-            self.protection_badges["trip"].hide()
-            self.reset_trip_button.hide()
-            return
-        trip = p.trip_reason
-        badge("ovp", f"OVP {fmt(hw.ovp_voltage)} V" if hw.ovp_enabled else "OVP OFF",
-              "on" if hw.ovp_enabled else "off")
-        badge("ocp", "OCP N/A" if hw.ocp_current is None else
-              f"OCP {fmt(hw.ocp_current)} A" if hw.ocp_enabled else "OCP OFF",
-              "on" if hw.ocp_enabled else "off")
-        badge("cc", f"CC {p.cc_timeout_ms} ms" if p.cc_enabled else "CC OFF",
-              "on" if p.cc_enabled else "off")
+        # A missing hardware readback must never obscure a latched trip or
+        # the observed software protection status.
+        self.protection_card.setVisible(bool(cap.hardware_protection or cap.cc_timeout or trip))
         badge("trip", "TRIPPED", "trip")
         self.protection_badges["trip"].setVisible(bool(trip))
-        self.protection_summary.setText("Edits pending" if self._protection_dirty or self._cc_dirty else "")
-        for edit in (self.ovp, self.ocp):
-            set_property(edit, "dirty", self._protection_dirty and (edit is self.ovp or hw.ocp_current is not None))
         self.reset_trip_button.setVisible(bool(trip))
-        self.auto_thresholds.setChecked(self._auto_threshold_preferences.get(session, p.auto_thresholds))
-        if not self._protection_dirty:
-            self.ovp.setText(fmt(hw.ovp_voltage))
-            self.ocp.setText("N/A" if hw.ocp_current is None else fmt(hw.ocp_current))
-            self.ovp_enabled.setChecked(hw.ovp_enabled)
-            self.ocp_enabled.setChecked(hw.ocp_enabled)
-        if not self._cc_dirty:
-            self.cc_timeout.blockSignals(True)
-            self.cc_timeout.setValue(p.cc_timeout_ms)
-            self.cc_timeout.blockSignals(False)
-            self.cc_enabled.setChecked(p.cc_enabled)
+        if hw is not None:
+            badge("ovp", f"OVP {fmt(hw.ovp_voltage)} V" if hw.ovp_enabled else "OVP OFF",
+                  "on" if hw.ovp_enabled else "off")
+            badge("ocp", ("OCP ON" if hw.ocp_enabled else "OCP OFF") if s.profile.family == "N5700" else
+                  "OCP N/A" if hw.ocp_current is None else
+                  f"OCP {fmt(hw.ocp_current)} A" if hw.ocp_enabled else "OCP OFF",
+                  "on" if hw.ocp_enabled else "off")
+            for edit in (self.ovp, self.ocp):
+                set_property(edit, "dirty", self._protection_dirty and (edit is self.ovp or hw.ocp_current is not None))
+            if p is not None:
+                self.auto_thresholds.setChecked(self._auto_threshold_preferences.get(session, p.auto_thresholds))
+            if not self._protection_dirty:
+                self.ovp.setText(fmt(hw.ovp_voltage))
+                self.ocp.setText("N/A" if hw.ocp_current is None else fmt(hw.ocp_current))
+                self.ovp_enabled.setChecked(hw.ovp_enabled)
+                self.ocp_enabled.setChecked(hw.ocp_enabled)
+        else:
+            badge("ovp", "OVP ?", "off")
+            badge("ocp", "OCP ?" if cap.ocp else "OCP N/A", "off")
+            for edit in (self.ovp, self.ocp):
+                edit.clear()
+                set_property(edit, "dirty", False)
+            self.ovp_enabled.setChecked(False)
+            self.ocp_enabled.setChecked(False)
+        if p is not None:
+            badge("cc", f"CC {p.cc_timeout_ms} ms" if p.cc_enabled else "CC OFF",
+                  "on" if p.cc_enabled else "off")
+            badge("unr", "UNR ON" if p.unr_policy.enabled else "UNR OFF",
+                  "on" if p.unr_policy.enabled else "off")
+            if not self._cc_dirty:
+                self.unr_enabled.setChecked(p.unr_policy.enabled)
+                for control, value in ((self.unr_timeout, p.unr_policy.timeout_ms),
+                                       (self.unr_retry, p.unr_policy.retry_delay_ms)):
+                    control.blockSignals(True)
+                    control.setValue(value)
+                    control.blockSignals(False)
+                self.cc_timeout.blockSignals(True)
+                self.cc_timeout.setValue(p.cc_timeout_ms)
+                self.cc_timeout.blockSignals(False)
+                self.cc_enabled.setChecked(p.cc_enabled)
+        else:
+            badge("cc", "CC ?", "off")
+            self.cc_enabled.setChecked(False)
+        unavailable = (cap.hardware_protection and hw is None) or (cap.cc_timeout and p is None)
+        hardware_fault = s.profile.family == "N5700" and trip and s.state is not None and s.state.faults
+        self.protection_summary.setText("Manual recovery required" if hardware_fault else
+                                        "Protection unavailable" if unavailable else
+                                        "Edits pending" if self._protection_dirty or self._cc_dirty else "")
 
     def get_setpoints(self):
         try:
@@ -760,7 +904,8 @@ class MainWindow(QMainWindow):
 
     def get_hardware_protection(self):
         try:
-            session, _ = self._require()
+            session, s = self._require()
+            self._require_feature(s, "hardware_protection")
             self._submit(session, "Get hardware protection", session.get_hardware_protection)
         except Exception as exc:
             self._notify(str(exc), True)
@@ -768,9 +913,12 @@ class MainWindow(QMainWindow):
     def set_hardware_protection(self):
         try:
             session, s = self._require(off=True)
-            hw = s.protection.hardware
+            self._require_feature(s, "hardware_protection")
+            hw = s.protection.hardware if s.protection else None
+            if hw is None:
+                raise ValueError("Hardware protection readback unavailable.")
             candidate = HardwareProtection(self.ovp_enabled.isChecked(), float(self.ovp.text()),
-                                           self.ocp_enabled.isChecked() if hw.ocp_current is not None else False,
+                                           self.ocp_enabled.isChecked() if (hw.ocp_current is not None or s.profile.family == "N5700") else False,
                                            float(self.ocp.text()) if hw.ocp_current is not None else None)
             self._submit(session, "Set hardware protection", lambda: session.set_hardware_protection(
                 candidate, auto_thresholds=self.auto_thresholds.isChecked()))
@@ -779,9 +927,13 @@ class MainWindow(QMainWindow):
 
     def set_cc_protection(self):
         try:
-            session, _ = self._require()
+            session, s = self._require()
+            self._require_feature(s, "cc_timeout")
+            policy = (UNRPolicy(self.unr_enabled.isChecked(), self.unr_timeout.value(), self.unr_retry.value())
+                      if s.profile.family == "N5700" else None)
             self._submit(session, "Set CC protection", lambda: session.set_software_protection(
-                enabled=self.cc_enabled.isChecked(), timeout_ms=self.cc_timeout.value()))
+                enabled=self.cc_enabled.isChecked(), timeout_ms=self.cc_timeout.value(),
+                unr_policy=policy))
         except Exception as exc:
             self._notify(str(exc), True)
 
@@ -935,12 +1087,206 @@ class MainWindow(QMainWindow):
             self.ports.blockSignals(False)
         self._update_connect_button()
 
+    @property
+    def connection_interface(self):
+        return self.interface_selector.currentData()
+
+    def _on_interface_changed(self, *_):
+        if self.connection_interface not in self.SUPPORTED_INTERFACES:
+            self.interface_selector.setCurrentIndex(
+                self.interface_selector.findData(ConnectionInterface.RS232.value))
+        if not hasattr(self, "ethernet_status"):
+            return
+        ethernet = self.connection_interface == ConnectionInterface.ETHERNET
+        self.ports.setVisible(not ethernet)
+        self.refresh_button.setVisible(not ethernet)
+        self.settings_button.setVisible(not ethernet)
+        self.ethernet_host.setVisible(ethernet)
+        self.ethernet_port.setVisible(ethernet)
+        self.auto_refresh.setVisible(not ethernet)
+        self.auto_refresh_warning.setVisible(not ethernet and self.auto_refresh.isChecked())
+        self.connect_button.setVisible(not ethernet)
+        self.ethernet_connect_button.setVisible(ethernet)
+        if ethernet:
+            if self.demo:
+                side_hint = "Connect to the N5700 simulator."
+                main_hint = "Enter an IP address and click Connect for simulated N5767A control."
+            else:
+                side_hint = "Connect an N5700 using its IP address."
+                main_hint = "Enter the instrument IP address and click Connect."
+        else:
+            side_hint = "Connect an instrument using the COM port above."
+            main_hint = "Select a connection interface and available instrument, then click Connect."
+        self.empty_devices.setText(side_hint)
+        self.empty_hint.setText(main_hint)
+        self._update_connect_button()
+
+    def _endpoint_changed(self, *_):
+        if self.theme_settings is not None:
+            prefix = self._endpoint_settings_prefix
+            self.theme_settings.setValue(prefix + "_host", self.ethernet_host.text())
+            self.theme_settings.setValue(prefix + "_port", self.ethernet_port.value())
+        self._update_connect_button()
+
+    def _connection_target(self):
+        """Canonical endpoint displayed in the toolbar; never the Devices selection."""
+        if self.connection_interface == ConnectionInterface.RS232:
+            return self.ports.currentData()
+        if self.connection_interface == ConnectionInterface.ETHERNET:
+            try:
+                return "TCP://" + EthernetSettings(self.ethernet_host.text(),
+                                                   self.ethernet_port.value()).endpoint
+            except ValueError:
+                return None
+        return None
+
+    def _connection_session(self):
+        key = self._connection_target()
+        if key is None:
+            return None
+        try:
+            session = self.manager.get(key)
+        except SessionUnavailable:
+            return None
+        if (session.alive and session.snapshot.interface == self.connection_interface):
+            return session
+        return None
+
     def _update_connect_button(self, *_):
-        self.connect_button.setEnabled(not self._closing and self.ports.currentData() is not None)
+        if not hasattr(self, "disconnect_button"):
+            return
+        session = self._connection_session()
+        ethernet = self.connection_interface == ConnectionInterface.ETHERNET
+        if ethernet:
+            # Identify may report a malformed nonempty address without opening
+            # any socket. Do not open a second socket to a managed endpoint.
+            enabled = (self._ethernet_future is None and bool(self.ethernet_host.text().strip())
+                       and session is None)
+        else:
+            enabled = (self.connection_interface == ConnectionInterface.RS232
+                       and self._connection_target() is not None and session is None)
+        self.connect_button.setEnabled(not self._closing and enabled and not ethernet)
+        self.ethernet_connect_button.setEnabled(bool(
+            not self._closing and ethernet and enabled
+            and self._connection_target() is not None))
+        self._update_disconnect_button()
+
+    def _disconnect_session(self):
+        """Return only the currently selected live device on the active interface."""
+        if self._closing:
+            return None
+        session = self._session()
+        if session is None or not session.alive:
+            return None
+        snapshot = session.snapshot
+        if (snapshot.status != SessionStatus.READY or
+                snapshot.interface != self.connection_interface):
+            return None
+        # The session may have been replaced after the last GUI tick.
+        try:
+            if self.manager.get(snapshot.port) is session:
+                return session
+        except SessionUnavailable:
+            pass
+        return None
+
+    def _update_disconnect_button(self):
+        self.disconnect_button.setEnabled(self._disconnect_session() is not None)
+
+    def _set_ethernet_status(self, text, *, error=False):
+        self._ethernet_result_visible = True
+        self.ethernet_status.setText(text)
+        self.ethernet_status.setObjectName("error" if error else "muted")
+        self.ethernet_status.style().unpolish(self.ethernet_status)
+        self.ethernet_status.style().polish(self.ethernet_status)
+        self.ethernet_status.show()
+        self.tasks_label.show()
+        self.clear_errors.show()
+        self.clear_errors.setEnabled(self._ethernet_future is None)
+
+    def _identify_ethernet(self):
+        if self._closing or self._ethernet_future is not None:
+            return
+        try:
+            settings = EthernetSettings(self.ethernet_host.text(), self.ethernet_port.value())
+        except ValueError as exc:
+            self._set_ethernet_status(f"Ethernet · Invalid endpoint\n{exc}", error=True)
+            self._notify(str(exc), True)
+            return
+        if any(s.port == "TCP://" + settings.endpoint and self.manager.get(s.port).alive
+               for s in self.manager.snapshots()):
+            self._notify("Disconnect the managed Ethernet session before identifying the same endpoint.", True)
+            return
+        future = Future()
+        self._ethernet_future = future
+        self._ethernet_endpoint = settings.endpoint
+        self._set_ethernet_status(f"Ethernet · {settings.endpoint}\nIdentifying…")
+        self._notify(f"Ethernet {settings.endpoint}: reading *IDN? only.")
+        self.manager.activity_log.emit("ethernet_probe_started",
+                                       interface="Ethernet", endpoint=settings.endpoint)
+        probe = self._ethernet_probe
+
+        def worker():
+            try:
+                future.set_result(probe(settings))
+            except Exception as exc:
+                future.set_exception(exc)
+
+        try:
+            Thread(target=worker, name="ethernet-identify", daemon=False).start()
+        except RuntimeError as exc:
+            future.set_exception(exc)
+        self._update_connect_button()
+
+    def _connect_ethernet(self):
+        if self._closing or self._ethernet_future is not None:
+            return
+        if self.connection_interface != ConnectionInterface.ETHERNET or self._connection_session() is not None:
+            return
+        try:
+            settings = EthernetSettings(self.ethernet_host.text(), self.ethernet_port.value())
+            key = "TCP://" + settings.endpoint
+            self._dismissed_errors.pop(key, None)
+            self.manager.connect(settings, allow_remote=True, display=False, refresh_on_connect=False,
+                                 poll_mode=self.poll_mode, poll_interval=self.poll_interval, protect=True,
+                                 name_lookup=self.device_names.get,
+                                 unr_lookup=self.unr_policies.get,
+                                 ethernet_transport_factory=DemoN5700Transport if self.demo else None)
+            self._notify(f"{key}: connecting to instrument.")
+            self.tick()
+        except Exception as exc:
+            self._notify(f"Ethernet: {exc}", True)
+
+    def _collect_ethernet_probe(self):
+        future = self._ethernet_future
+        if future is None or not future.done():
+            return
+        self._ethernet_future = None
+        endpoint = self._ethernet_endpoint
+        try:
+            identity = future.result()
+            self._set_ethernet_status(
+                f"Ethernet · {endpoint}\nIDENTIFIED — diagnostic only\n"
+                f"{identity.model}\n{identity.manufacturer}\n"
+                f"Serial: {identity.serial_number}\nFW: {identity.firmware_version}")
+            self.manager.activity_log.emit("ethernet_probe_result", interface="Ethernet",
+                                           endpoint=endpoint, outcome="identified", identity=asdict(identity))
+            self._notify(f"Ethernet {endpoint}: {identity.model} identified. Socket closed; no control session.")
+        except Exception as exc:
+            self._set_ethernet_status(f"Ethernet · {endpoint}\nERROR\n{exc}", error=True)
+            self.manager.activity_log.emit("ethernet_probe_result", interface="Ethernet",
+                                           endpoint=endpoint, outcome="error", error=str(exc))
+            self._notify(f"Ethernet {endpoint}: {exc}", True)
+        self._update_connect_button()
 
     def connect_selected(self):
+        if self._closing:
+            return
+        if self.connection_interface == ConnectionInterface.ETHERNET:
+            self._connect_ethernet()
+            return
         port = self.ports.currentData()
-        if self._closing or not port:
+        if not port or self.connection_interface != ConnectionInterface.RS232 or self._connection_session() is not None:
             return
         try:
             # Each explicit Connect uses the current visible auto-refresh preference.
@@ -949,7 +1295,8 @@ class MainWindow(QMainWindow):
             self._dismissed_errors.pop(port, None)
             session = self.manager.connect(replace(self.settings, port=port), allow_remote=True,
                                            display=self.animate, refresh_on_connect=authorized,
-                                           poll_mode=self.poll_mode, poll_interval=self.poll_interval, protect=True)
+                                           poll_mode=self.poll_mode, poll_interval=self.poll_interval, protect=True,
+                                           name_lookup=self.device_names.get)
             if authorized:
                 self._unloaded_sessions.add(session)
             self._notify(f"{port}: connecting at {session.settings.baudrate} baud.")
@@ -966,14 +1313,13 @@ class MainWindow(QMainWindow):
             self._notify(f"{port}: {exc}", True)
 
     def disconnect_selected(self):
-        session = self._session()
+        # Recheck the selected card and interface even if invoked directly or
+        # the connection state has changed since the button was last painted.
+        session = self._disconnect_session()
         if session is None:
+            self._update_disconnect_button()
             return
-        s = session.snapshot
-        if self.manager.get(s.port) is session:
-            self.disconnect_port(s.port)
-        else:
-            self._notify(f"{s.port}: session changed; disconnect cancelled.", True)
+        self.disconnect_port(session.snapshot.port)
 
     def open_settings(self):
         dialog = SettingsDialog(self.settings, self.animate, self,
@@ -984,6 +1330,25 @@ class MainWindow(QMainWindow):
 
     def _session(self):
         return self._selected_session
+
+    def _user_device_selection(self, *_):
+        self._selection_changed()
+        session = self._session()
+        if session is None or self._closing:
+            return
+        snapshot = session.snapshot
+        index = self.interface_selector.findData(snapshot.interface.value)
+        if index >= 0:
+            self.interface_selector.setCurrentIndex(index)
+        if snapshot.interface == ConnectionInterface.ETHERNET:
+            settings = session.settings.network
+            self.ethernet_host.setText(settings.host)
+            self.ethernet_port.setValue(settings.port)
+        else:
+            index = self.ports.findData(snapshot.port)
+            if index >= 0:
+                self.ports.setCurrentIndex(index)
+        self._update_connect_button()
 
     def _selection_changed(self, *_):
         item = self.devices.currentItem()
@@ -1000,62 +1365,154 @@ class MainWindow(QMainWindow):
             self.unloaded.blockSignals(False)
             self._render_selected()
 
+    def _device_menu(self, pos):
+        item = self.devices.itemAt(pos)
+        if item is None or self._closing:
+            return
+        try:
+            session = self.manager.get(item.data(Qt.ItemDataRole.UserRole))
+        except Exception:
+            return
+        snapshot = session.snapshot
+        if snapshot.status != SessionStatus.READY or snapshot.identity is None:
+            return
+        menu = QMenu(self)
+        rename = menu.addAction("Rename instrument…")
+        reset = menu.addAction("Restore model name")
+        reset.setEnabled(snapshot.alias is not None)
+        action = menu.exec(self.devices.viewport().mapToGlobal(pos))
+        if action == rename:
+            self.rename_instrument(session)
+        elif action == reset:
+            self._set_instrument_name(session, None)
+        menu.deleteLater()
+
+    def rename_instrument(self, session):
+        snapshot = session.snapshot
+        if snapshot.status != SessionStatus.READY or snapshot.identity is None:
+            return
+        identity = snapshot.identity
+        binding = ("Name follows the instrument serial number."
+                   if usable_serial(identity) else
+                   "No usable serial number: name is linked to this model and connection endpoint.")
+        text, accepted = QInputDialog.getText(
+            self, "Rename instrument",
+            f"{identity.model} · {snapshot.port}\n{binding}\n"
+            f"Instrument name (max. {MAX_NAME_LENGTH} characters; blank restores model):",
+            QLineEdit.EchoMode.Normal, snapshot.alias or "")
+        if accepted:
+            self._set_instrument_name(session, text)
+
+    def _set_instrument_name(self, session, text):
+        try:
+            name = normalize_name(text)
+            snapshot = session.snapshot
+            if (self._closing or self.manager.get(snapshot.port) is not session
+                    or snapshot.status != SessionStatus.READY or snapshot.identity is None):
+                raise ValueError("Instrument disconnected; name change cancelled.")
+            key = instrument_key(snapshot.identity, snapshot.port)
+            # Valid serial IDs are expected to be unique. Refuse an ambiguous
+            # rename if two currently connected instruments report the same key.
+            for other in self.manager.snapshots():
+                if (other.port != snapshot.port and other.identity is not None
+                        and other.status in (SessionStatus.CONNECTING, SessionStatus.READY)
+                        and instrument_key(other.identity, other.port) == key):
+                    raise ValueError("Duplicate instrument serial number. Name change cancelled to avoid ambiguity.")
+            session.set_alias(name)
+            self.device_names.set(snapshot.identity, snapshot.port, name)
+            saved = True
+            if self.theme_settings is not None:
+                self.theme_settings.setValue(self._names_settings_key, self.device_names.serialize())
+                self.theme_settings.sync()
+                saved = self.theme_settings.status() == QSettings.Status.NoError
+            self.tick()
+            if not saved:
+                self._notify(f"{snapshot.port}: name changed, but settings could not be saved.", True)
+            else:
+                self._notify(f"{snapshot.port}: name set to {name or snapshot.identity.model}.")
+        except Exception as exc:
+            self._notify(str(exc), True)
+
+    def _update_device_card(self, item, s):
+        port = s.port
+        if s.protection and s.protection.trip_reason:
+            status, kind = "TRIPPED", "off"
+        elif s.operation:
+            status, kind = s.operation, "busy"
+        elif not self._usable(s):
+            status, kind = "Output unknown", "unknown"
+        else:
+            status, kind = ("Output ON", "on") if s.state.output_enabled else ("Output OFF", "off")
+        model = s.identity.model if s.identity else "Unknown"
+        usable = self._usable(s)
+        measured_now = usable and not s.verification_pending
+        voltage = f"{measured(s.state.measured_voltage)} V" if measured_now else "—"
+        current = f"{measured(s.state.measured_current)} A" if measured_now else "—"
+        trip_data = None
+        if s.protection and s.protection.trip_reason:
+            reason = s.protection.trip_reason
+            reason = {"CC TIMEOUT": "CC PROTECTION TRIPPED",
+                      "OVERVOLTAGE_PROTECTION": "OVP TRIPPED",
+                      "OVERCURRENT_PROTECTION": "OCP TRIPPED"}.get(reason, reason.replace("_", " "))
+            confirmed = bool(s.protection.off_verified and s.state is not None and not s.state.output_enabled)
+            detail = "Output OFF · confirmed" if confirmed else "OFF NOT confirmed"
+            trip_data = (reason, detail, confirmed)
+        trip_changed = item.data(TRIP_ROLE) != trip_data
+        if trip_changed:
+            item.setData(TRIP_ROLE, trip_data)
+            item.setSizeHint(QSize(0, 112 if trip_data else 83))
+        data = (model, port, status, kind, voltage, current)
+        alias_changed = item.data(ALIAS_ROLE) != s.alias
+        if alias_changed:
+            item.setData(ALIAS_ROLE, s.alias)
+        if item.data(DEVICE_ROLE) != data or trip_changed or alias_changed:
+            item.setData(DEVICE_ROLE, data)
+            title = s.alias or model
+            endpoint = port.removeprefix("TCP://")
+            subtitle = (f"{model} · {endpoint}" if s.alias else
+                        endpoint if s.interface == ConnectionInterface.ETHERNET else f"{endpoint} · RS-232")
+            item.setText(f"{title}\n{subtitle}\n{status}   {voltage}   {current}" +
+                         (f"\n{trip_data[0]}\n{trip_data[1]}" if trip_data else ""))
+
     def _reconcile_devices(self, snapshots):
         ready = tuple(s.port for s in snapshots if s.status == SessionStatus.READY)
-        if ready != self._device_ports:
+        rebuilding = ready != self._device_ports
+        if rebuilding:
             previous = self._selected
-            self.devices.blockSignals(True)
-            self.devices.clear()
-            for port in ready:
-                item = QListWidgetItem()
-                item.setData(Qt.ItemDataRole.UserRole, port)
-                item.setSizeHint(QSize(0, 83))
-                self.devices.addItem(item)
-            self._device_ports = ready
-            if ready:
-                self.devices.setCurrentRow(ready.index(previous) if previous in ready else 0)
-            self.devices.blockSignals(False)
+            signals = self.devices.blockSignals(True)
+            updates = self.devices.updatesEnabled()
+            self.devices.setUpdatesEnabled(False)
+            try:
+                self.devices.clear()
+                for port in ready:
+                    item = QListWidgetItem()
+                    item.setData(Qt.ItemDataRole.UserRole, port)
+                    item.setSizeHint(QSize(0, 83))
+                    # Populate all roles and the real height before insertion:
+                    # the delegate never sees an unfinished placeholder row.
+                    self._update_device_card(item, self._snapshots[port])
+                    self.devices.addItem(item)
+                self._device_ports = ready
+                if ready:
+                    self.devices.setCurrentRow(ready.index(previous) if previous in ready else 0)
+                self._fit_devices_height()
+            finally:
+                self.devices.blockSignals(signals)
+                self.devices.setUpdatesEnabled(updates)
+        else:
+            for row, port in enumerate(ready):
+                self._update_device_card(self.devices.item(row), self._snapshots[port])
+            self._fit_devices_height()
+        self.empty_devices.setVisible(not ready)
+        self.connection_count.setText(f"{len(ready)} device{'s' if len(ready) != 1 else ''} connected")
+        if rebuilding:
             self._selection_changed()
-        for row, port in enumerate(ready):
-            s = self._snapshots[port]
-            if s.protection and s.protection.trip_reason:
-                status, kind = "TRIPPED", "off"
-            elif s.operation:
-                status, kind = s.operation, "busy"
-            elif not self._usable(s):
-                status, kind = "Output unknown", "unknown"
-            else:
-                status, kind = ("Output ON", "on") if s.state.output_enabled else ("Output OFF", "off")
-            model = s.identity.model if s.identity else "Unknown"
-            item = self.devices.item(row)
-            usable = self._usable(s)
-            measured_now = usable and not s.verification_pending
-            voltage = f"{measured(s.state.measured_voltage)} V" if measured_now else "—"
-            current = f"{measured(s.state.measured_current)} A" if measured_now else "—"
-            trip_data = None
-            if s.protection and s.protection.trip_reason:
-                reason = s.protection.trip_reason
-                reason = {"CC TIMEOUT": "CC PROTECTION TRIPPED",
-                          "OVERVOLTAGE_PROTECTION": "OVP TRIPPED",
-                          "OVERCURRENT_PROTECTION": "OCP TRIPPED"}.get(reason, reason.replace("_", " "))
-                confirmed = bool(s.protection.off_verified and s.state is not None and not s.state.output_enabled)
-                detail = "Output OFF · confirmed" if confirmed else "OFF NOT confirmed"
-                trip_data = (reason, detail, confirmed)
-            trip_changed = item.data(TRIP_ROLE) != trip_data
-            if trip_changed:
-                item.setData(TRIP_ROLE, trip_data)
-                item.setSizeHint(QSize(0, 112 if trip_data else 83))
-            data = (model, port, status, kind, voltage, current)
-            if item.data(DEVICE_ROLE) != data or trip_changed:
-                item.setData(DEVICE_ROLE, data)
-                item.setText(f"{model}\n{port} · RS-232\n{status}   {voltage}   {current}" +
-                             (f"\n{trip_data[0]}\n{trip_data[1]}" if trip_data else ""))
+
+    def _fit_devices_height(self):
         height = min(310, max(82, sum(self.devices.item(i).sizeHint().height()+3
                                     for i in range(self.devices.count()))))
         if self.devices.height() != height:
             self.devices.setFixedHeight(height)
-        self.empty_devices.setVisible(not ready)
-        self.connection_count.setText(f"{len(ready)} device{'s' if len(ready) != 1 else ''} connected")
 
     def _unloaded_changed(self, checked):
         session = self._session()
@@ -1067,10 +1524,13 @@ class MainWindow(QMainWindow):
         self._update_controls()
 
     def clear_connection_errors(self):
+        if self._ethernet_future is None:
+            self._ethernet_result_visible = False
+            self.ethernet_status.hide()
         for s in self.manager.snapshots():
             if s.status == SessionStatus.ERROR:
                 self._dismissed_errors[s.port] = self.manager.get(s.port)
-        self._notify("Completed connection errors cleared.")
+        self._notify("Completed connection status cleared.")
         self.tick()
 
     def _reconcile_tasks(self, snapshots):
@@ -1089,9 +1549,10 @@ class MainWindow(QMainWindow):
                 self._tasks[port] = widget
                 self.task_layout.insertWidget(self.task_layout.count()-1, widget)
             self._tasks[port].render(snap)
-        self.tasks_label.setVisible(bool(active))
-        self.clear_errors.setVisible(bool(active))
-        self.clear_errors.setEnabled(any(s.status == SessionStatus.ERROR for s in active.values()))
+        self.tasks_label.setVisible(bool(active) or self._ethernet_result_visible)
+        self.clear_errors.setVisible(bool(active) or self._ethernet_result_visible)
+        self.clear_errors.setEnabled(any(s.status == SessionStatus.ERROR for s in active.values())
+                                     or (self._ethernet_result_visible and self._ethernet_future is None))
         # Keep the expanding area even when empty, so Devices stays at the top.
         self.task_scroll.setVisible(True)
 
@@ -1135,6 +1596,13 @@ class MainWindow(QMainWindow):
             except Exception as exc:
                 self._notify(f"{port} · {pending.action}: {exc}", True)
             else:
+                if pending.action == "Set CC protection":
+                    snapshot = pending.session.snapshot
+                    if snapshot.profile.family == "N5700":
+                        self.unr_policies.set(snapshot.identity, snapshot.port, snapshot.protection.unr_policy)
+                        if self.theme_settings is not None:
+                            self.theme_settings.setValue(self._unr_settings_key, self.unr_policies.serialize())
+                            self.theme_settings.sync()
                 if self._session() is pending.session:
                     if pending.reset_fields:
                         self._draft_dirty = False
@@ -1184,13 +1652,15 @@ class MainWindow(QMainWindow):
                 elif s.status == SessionStatus.DISCONNECTED and not self._closing:
                     self._notify(f"{s.port}: disconnected. Output state is not monitored.")
         self._collect_futures()
+        self._collect_ethernet_probe()
         self._reconcile_devices(snapshots)
         self._selection_changed()
         self._reconcile_tasks(snapshots)
         self._populate_ports()
         self._render_selected()
         self._update_log_status()
-        if self._closing and not any(self.manager.get(s.port).alive for s in snapshots):
+        if (self._closing and self._ethernet_future is None
+                and not any(self.manager.get(s.port).alive for s in snapshots)):
             self.manager.activity_log.stop()
             if not self.manager.activity_log.alive:
                 self._shutdown_complete = True
@@ -1205,20 +1675,93 @@ class MainWindow(QMainWindow):
         for edit in (self.voltage, self.current):
             set_property(edit, "dirty", self._draft_dirty)
 
+    def _apply_profile_capabilities(self, profile):
+        """Update presentation only when the identified profile changes.
+
+        The existing session still controls a single channel. Multi-channel
+        profiles can be described, but the driver factory must reject them
+        until channel-aware I/O is implemented.
+        """
+        if profile == self._presentation_profile:
+            return
+        self._presentation_profile = profile
+        cap = profile.capabilities
+        channel = profile.primary_channel
+        switchable = channel.switchable_range
+        self.low.setVisible(switchable and any(r.name == "LOW" for r in channel.ranges))
+        self.high.setVisible(switchable and any(r.name == "HIGH" for r in channel.ranges))
+        self.range_label.setVisible(switchable)
+        # Move the same widgets rather than creating alternate controls:
+        # signals, draft values and verification remain unchanged.
+        heading = self.output_heading
+        heading.removeWidget(self.limits)
+        heading.removeWidget(self.applied)
+        heading.setHorizontalSpacing(4 if switchable else 18)
+        if switchable:
+            heading.setColumnStretch(0, 1)
+            heading.setColumnStretch(3, 0)
+            self.limits.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            heading.addWidget(self.applied, 1, 0)
+            heading.addWidget(self.limits, 1, 1, 1, 2)
+        else:
+            heading.setColumnStretch(0, 0)
+            heading.setColumnStretch(3, 1)
+            self.limits.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
+            heading.addWidget(self.limits, 0, 1, 1, 2, Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
+            heading.addWidget(self.applied, 1, 0, 1, 4)
+        n5700 = profile.family == "N5700"
+        self.ovp_enabled.setText("OVP, V")
+        self.ocp_enabled.setText("OCP (CC trip)" if n5700 else "OCP, A")
+        grid = self.protection_grid
+        grid.removeWidget(self.ocp_enabled)
+        grid.addWidget(self.ocp_enabled, 2 if n5700 else 1, 1, Qt.AlignmentFlag.AlignVCenter)
+        self.memory_card.setVisible(cap.has_memory)
+        self.hello.setVisible(cap.display_text)
+        self.beep.setVisible(cap.beep)
+        for widget in (self.hardware_heading, self.auto_thresholds,
+                       self.protection_set, self.protection_get):
+            widget.setVisible(cap.hardware_protection)
+        for widget in (self.ovp, self.ovp_enabled):
+            widget.setVisible(cap.ovp)
+        # Preserve the familiar disabled OCP N/A fields on the current
+        # OVP-only E364xA instruments. No hardware group means no OCP fields.
+        self.ocp.setVisible(cap.hardware_protection and profile.family != "N5700")
+        self.ocp_enabled.setVisible(cap.hardware_protection)
+        for widget in (self.software_heading, self.cc_enabled, self.cc_timeout, self.cc_set):
+            widget.setVisible(cap.cc_timeout)
+        self.protection_badges["ovp"].setVisible(cap.ovp)
+        self.protection_badges["ocp"].setVisible(cap.hardware_protection)
+        self.protection_badges["cc"].setVisible(cap.cc_timeout)
+        self.protection_badges["unr"].setVisible(n5700)
+        self.unr_group.setVisible(n5700)
+        self.unr_separator.setVisible(cap.hardware_protection and cap.cc_timeout)
+        # With no UNR group, leave the stretch between the dividers.
+        for column in (4, 10):
+            grid.setColumnStretch(column, 1 if n5700 else 0)
+        self.protection_separator.setVisible(cap.hardware_protection and cap.cc_timeout)
+        self.controls_layout.invalidate()
+        self._fit_control_cards()
+
     def _render_selected(self):
+        self._update_disconnect_button()
         session = self._session()
         if session is None or session.snapshot.status != SessionStatus.READY:
             self.stack.setCurrentIndex(0)
-            self.disconnect_button.setEnabled(False)
             self.plot.bind(None)
             return
         s = session.snapshot
         self.stack.setCurrentIndex(1)
-        self.disconnect_button.setEnabled(not self._closing)
+        self._apply_profile_capabilities(s.profile)
         identity, settings = s.identity, session.settings
-        self.model_label.setText(identity.model)
-        self.metadata.setText(f"{identity.manufacturer} · {s.port} · {settings.baudrate} baud · "
-                              f"{settings.bytesize}{settings.parity}{settings.stopbits} · "
+        title = s.device_name or identity.model
+        self.model_label.setText(self.model_label.fontMetrics().elidedText(
+            title, Qt.TextElideMode.ElideRight, 178) if s.alias else identity.model)
+        self.model_label.setAccessibleName(title)
+        identity_line = (f"{identity.model} · {s.port} · {identity.manufacturer}" if s.alias else
+                         f"{identity.manufacturer} · {s.port}")
+        transport_text = ("Ethernet · TCP" if s.interface == ConnectionInterface.ETHERNET else
+                          f"{settings.baudrate} baud · {settings.bytesize}{settings.parity}{settings.stopbits}")
+        self.metadata.setText(f"{identity_line} · {transport_text} · "
                               f"{session.poll_mode.value} / {session.poll_interval*1000:g} ms")
         self.firmware_label.setText(f"FW {identity.firmware_version}")
         usable = self._usable(s)
@@ -1233,6 +1776,7 @@ class MainWindow(QMainWindow):
             self.metrics["power"].setText("—" if s.verification_pending else f"{measured(state.measured_power)} W")
             self.metrics["mode"].setText("TRIPPED" if tripped else state.regulation_mode.value)
             set_property(self.metrics["mode"], "trip", tripped)
+            set_property(self.metrics["mode"], "unregulated", not tripped and state.regulation_mode == RegulationMode.UNREGULATED)
             self.output_badge.set_status("TRIPPED" if tripped else "OUTPUT ON" if state.output_enabled else "OUTPUT OFF",
                                          "off" if tripped else "on" if state.output_enabled else "off")
             self.faults.setText(("TRIPPED: " + s.protection.trip_reason +
@@ -1317,8 +1861,7 @@ class MainWindow(QMainWindow):
 
     @staticmethod
     def _limits(s):
-        p = s.profile
-        return (p.low_voltage, p.low_current) if s.state.output_range == OutputRange.LOW else (p.high_voltage, p.high_current)
+        return s.profile.primary_channel.limits(s.state.output_range)
 
     def _update_controls(self, *_):
         session = self._session()
@@ -1332,16 +1875,27 @@ class MainWindow(QMainWindow):
         tripped = bool(p and p.trip_reason)
         safe_condition = valid and not tripped and not s.state.faults and s.state.regulation_mode != RegulationMode.UNKNOWN
         hw = p.hardware if p else None
-        hardware_editable = bool(off and not tripped and hw is not None)
-        for widget in (self.ovp, self.ovp_enabled, self.protection_set):
-            widget.setEnabled(hardware_editable)
-        for widget in (self.ocp, self.ocp_enabled):
-            widget.setEnabled(bool(hardware_editable and hw.ocp_current is not None))
+        profile = s.profile if s else None
+        cap = profile.capabilities if profile else None
+        has_memory = bool(cap and cap.has_memory)
+        hardware_editable = bool(off and not tripped and hw is not None and cap and cap.hardware_protection)
+        for widget in (self.ovp, self.ovp_enabled):
+            widget.setEnabled(bool(hardware_editable and cap.ovp))
+        n5700 = bool(profile and profile.family == "N5700")
+        if n5700:
+            self.ovp_enabled.setEnabled(False)
+        self.protection_set.setEnabled(hardware_editable)
+        self.ocp.setEnabled(bool(hardware_editable and cap.ocp and hw.ocp_current is not None))
+        self.ocp_enabled.setEnabled(bool(hardware_editable and cap.ocp and (n5700 or hw.ocp_current is not None)))
         for widget in (self.cc_enabled, self.cc_timeout, self.cc_set):
-            widget.setEnabled(bool(valid and not tripped and p))
-        self.auto_thresholds.setEnabled(bool(valid and hw is not None))
-        self.protection_get.setEnabled(bool(valid and hw is not None))
-        self.reset_trip_button.setEnabled(bool(off and tripped))
+            widget.setEnabled(bool(valid and not tripped and p and cap and cap.cc_timeout))
+        unr_editable = bool(off and not tripped and p and n5700)
+        self.unr_enabled.setEnabled(unr_editable)
+        self.unr_timeout.setEnabled(unr_editable and self.unr_enabled.isChecked())
+        self.unr_retry.setEnabled(unr_editable and self.unr_enabled.isChecked())
+        self.auto_thresholds.setEnabled(bool(valid and hw is not None and cap and cap.hardware_protection))
+        self.protection_get.setEnabled(bool(valid and hw is not None and cap and cap.hardware_protection))
+        self.reset_trip_button.setEnabled(bool(off and tripped and not (n5700 and s.state.faults)))
         self.get.setEnabled(bool(valid))
         slot = self.memory_slot.currentData() is not None
         editable = valid and (off or safe_condition)
@@ -1349,9 +1903,11 @@ class MainWindow(QMainWindow):
             edit.setEnabled(bool(editable))
         self.apply.setEnabled(bool(editable))
         for b, r in ((self.low, OutputRange.LOW), (self.high, OutputRange.HIGH)):
-            b.setEnabled(bool(off and not tripped and not self._draft_dirty and s.state.output_range != r))
-        self.hello.setEnabled(bool(idle and not tripped))
-        self.beep.setEnabled(bool(idle and not tripped))
+            supported = bool(profile and profile.primary_channel.switchable_range
+                             and any(item.name == r for item in profile.primary_channel.ranges))
+            b.setEnabled(bool(supported and off and not tripped and not self._draft_dirty and s.state.output_range != r))
+        self.hello.setEnabled(bool(idle and not tripped and cap and cap.display_text))
+        self.beep.setEnabled(bool(idle and not tripped and cap and cap.beep))
         set_property(self.power_button, "confirmedPending", bool(usable and s.verification_pending))
         if s is not None and s.operation:
             self._displayed_output_action = None
@@ -1375,12 +1931,12 @@ class MainWindow(QMainWindow):
             self._displayed_output_action = None
             self.power_button.update_appearance("Unavailable", "unknown")
             self.power_button.setEnabled(False)
-        self.memory_slot.setEnabled(bool(idle))
-        self.save.setEnabled(bool(off and safe_condition and slot and not self._draft_dirty))
-        self.unloaded.setEnabled(bool(idle))
+        self.memory_slot.setEnabled(bool(idle and has_memory))
+        self.save.setEnabled(bool(has_memory and off and safe_condition and slot and not self._draft_dirty))
+        self.unloaded.setEnabled(bool(idle and has_memory))
         authorized = session in self._unloaded_sessions
-        self.recall.setEnabled(bool(authorized and off and not tripped and slot and not self._draft_dirty))
-        self.read_memory.setEnabled(bool(authorized and off and not tripped and not self._draft_dirty and s.profile))
+        self.recall.setEnabled(bool(has_memory and authorized and off and not tripped and slot and not self._draft_dirty))
+        self.read_memory.setEnabled(bool(has_memory and authorized and off and not tripped and not self._draft_dirty))
 
     def _require(self, *, off=False, clean=False, usable=True):
         session = self._session()
@@ -1396,6 +1952,11 @@ class MainWindow(QMainWindow):
         if clean and self._draft_dirty:
             raise ValueError("Set edited setpoints or select the device again to discard edits.")
         return session, s
+
+    @staticmethod
+    def _require_feature(snapshot, feature):
+        if snapshot.profile is None or not getattr(snapshot.profile.capabilities, feature):
+            raise ValueError("This function is not supported by the selected instrument.")
 
     def _submit(self, session, action, operation, *, reset_fields=False):
         try:
@@ -1424,7 +1985,10 @@ class MainWindow(QMainWindow):
 
     def change_range(self, target):
         try:
-            session, _ = self._require(off=True, clean=True)
+            session, s = self._require(off=True, clean=True)
+            channel = s.profile.primary_channel
+            if not channel.switchable_range or not any(r.name == target for r in channel.ranges):
+                raise ValueError("The selected output range is not supported.")
             self._submit(session, f"Range {target.value}", lambda: session.set_range(target), reset_fields=True)
         except Exception as exc:
             self._notify(str(exc), True)
@@ -1472,6 +2036,7 @@ class MainWindow(QMainWindow):
     def save_slot(self):
         try:
             session, s = self._require(off=True, clean=True)
+            self._require_feature(s, "has_memory")
             slot = self.memory_slot.currentData()
             if slot is None:
                 raise ValueError("Select a memory slot.")
@@ -1493,6 +2058,7 @@ class MainWindow(QMainWindow):
     def recall_slot(self):
         try:
             session, s = self._require(off=True, clean=True)
+            self._require_feature(s, "has_memory")
             slot = self.memory_slot.currentData()
             if slot is None:
                 raise ValueError("Select a memory slot.")
@@ -1506,6 +2072,7 @@ class MainWindow(QMainWindow):
     def refresh_memory(self):
         try:
             session, s = self._require(off=True, clean=True)
+            self._require_feature(s, "has_memory")
             if session not in self._unloaded_sessions:
                 raise ValueError("Confirm unloaded bench using the checkbox in Saved configurations.")
             self._submit(session, "Refresh configurations", lambda: session.refresh_configurations(
@@ -1515,14 +2082,16 @@ class MainWindow(QMainWindow):
 
     def say_hello(self):
         try:
-            session, _ = self._require(usable=False)
+            session, s = self._require(usable=False)
+            self._require_feature(s, "display_text")
             self._submit(session, "Say Hello", session.say_hello)
         except Exception as exc:
             self._notify(str(exc), True)
 
     def say_beep(self):
         try:
-            session, _ = self._require(usable=False)
+            session, s = self._require(usable=False)
+            self._require_feature(s, "beep")
             self._submit(session, "Say BEEP", session.say_beep)
         except Exception as exc:
             self._notify(str(exc), True)
@@ -1546,6 +2115,10 @@ class MainWindow(QMainWindow):
         available = self.width() - 230 - 20 - 9
         regular = "spacing: 5px;"
         compact = "spacing: 3px; font-size: 11px;"
+
+        if self.memory_card.isHidden():
+            self.controls_layout.setDirection(QBoxLayout.Direction.LeftToRight)
+            return
 
         def required_width():
             return (self.output_card.minimumSizeHint().width()
@@ -1583,17 +2156,21 @@ class MainWindow(QMainWindow):
         if self._closing:
             event.ignore()
             return
-        active = any(self.manager.get(s.port).alive for s in self.manager.snapshots()) or self.manager.activity_log.alive
+        active = (self._ethernet_future is not None or self.manager.activity_log.alive
+                  or any(self.manager.get(s.port).alive for s in self.manager.snapshots()))
         self._closing = True
+        if self.theme_settings is not None:
+            self.theme_settings.sync()
         if self._archive_dialog is not None:
             self._archive_dialog.close()
         self.port_timer.stop()
         self.manager.request_close()
-        for widget in (self.ports, self.connect_button, self.refresh_button,
+        for widget in (self.interface_selector, self.ports, self.ethernet_host, self.ethernet_port,
+                       self.connect_button, self.ethernet_connect_button, self.refresh_button,
                        self.disconnect_button, self.settings_button, self.auto_refresh, self.devices, self.appearance, self.log_checkbox, self.events_only_checkbox, self.archives_button):
             widget.setEnabled(False)
         self._update_controls()
-        self._notify("Closing sessions. Waiting for active operations and serial port cleanup...")
+        self._notify("Closing sessions. Waiting for active operations and connection cleanup...")
         if active:
             event.ignore()
         else:

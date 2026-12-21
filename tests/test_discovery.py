@@ -82,6 +82,29 @@ class DiscoveryTests(unittest.TestCase):
         self.assertEqual(d.profile.memory_locations, 3)
         self.assertTrue(created[0].closed)
 
+    def test_n5700_identity_with_two_revisions(self):
+        for model in ("N5741A", "N5752A", "N5767A", "N5772A"):
+            with self.subTest(model=model):
+                identity = DeviceIdentity.parse(f" Agilent Technologies , {model.lower()}, 0 , A.01.05 , A.02.03 ")
+                self.assertEqual(identity.model, model)
+                self.assertEqual(identity.serial_number, "0")
+                self.assertEqual(identity.firmware_version, "A.01.05,A.02.03")
+                self.assertEqual(self.registry.resolve(identity).family, "N5700")
+        self.assertEqual(DeviceIdentity.parse("Keysight,N5767A,MY001,1.0").firmware_version, "1.0")
+
+    def test_bad_revisions_or_extra_fields_rejected_with_reply(self):
+        for reply in (
+            "Agilent Technologies,E3645A,0,A.01.05,A.02.03",
+            "Agilent Technologies,N5767A,0,A.01.05,",
+            "Agilent Technologies,N5767A,0,,A.02.03",
+            "Agilent Technologies,N5767A,,A.01.05,A.02.03",
+            "Agilent Technologies,N5767A,0,A.01.05,A.02.03,EXTRA",
+            "Agilent Technologies,N5767A,0",
+        ):
+            with self.subTest(reply=reply), self.assertRaises(ValueError) as error:
+                DeviceIdentity.parse(reply)
+            self.assertIn(repr(reply), str(error.exception))
+
     def test_unknown_model(self):
         t, created = build(b"Keysight Technologies,N5767A,MY001,1.0\n")
         with self.assertRaises(UnsupportedDevice):

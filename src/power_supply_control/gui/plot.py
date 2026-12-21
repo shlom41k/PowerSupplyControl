@@ -1443,7 +1443,7 @@ class GraphPanel(QWidget):
 
     def _suggested_path(self, suffix):
         name = f"{self.model}_{self.port}_{datetime.now():%Y%m%d_%H%M%S}{suffix}"
-        return str(Path.home()/name.replace("/", "_").replace("\\", "_"))
+        return str(Path.home()/name.translate(str.maketrans({c: "_" for c in '<>:"/\\|?*'})))
 
     def save_csv(self, path):
         if self.session is None:
@@ -1607,7 +1607,10 @@ class ArchiveDialog(QDialog):
             # Full recording bytes are only copied when a source is selected.
             if session is previous and selected_index < 0:
                 selected_index = len(self._selected_entries)
-            self.selector.addItem(f"Session · {model} · {port} · {count:,} points")
+            snapshot = getattr(session, "snapshot", None)
+            alias = getattr(snapshot, "alias", None)
+            title = f"{alias} · {model}" if alias else model
+            self.selector.addItem(f"Session · {title} · {port} · {count:,} points")
             self._selected_entries.append(("session", (session, model, port)))
         if self._selected_entries:
             self.selector.setCurrentIndex(max(0, selected_index))

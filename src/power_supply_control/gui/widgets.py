@@ -10,6 +10,7 @@ from .theme import FG, MUTED, BLUE, GREEN, OFF_RED, BUSY_ORANGE, UNKNOWN_GRAY, t
 
 DEVICE_ROLE = Qt.ItemDataRole.UserRole + 1
 TRIP_ROLE = Qt.ItemDataRole.UserRole + 2
+ALIAS_ROLE = Qt.ItemDataRole.UserRole + 3
 CONFIG_ROLE = Qt.ItemDataRole.UserRole + 1
 STATUS_COLORS = {"on": GREEN, "off": OFF_RED, "busy": BUSY_ORANGE, "unknown": UNKNOWN_GRAY}
 
@@ -30,9 +31,17 @@ class DeviceCardDelegate(QStyledItemDelegate):
             super().paint(painter, option, index)
             return
         model, port, status, kind, voltage, current = data
+        alias = index.data(ALIAS_ROLE)
+        title = alias or model
+        ethernet = port.startswith("TCP://")
+        endpoint = port.removeprefix("TCP://")
+        subtitle = f"{model} · {endpoint}" if alias else endpoint if ethernet else f"{endpoint} · RS-232"
         selected = bool(option.state & QStyle.StateFlag.State_Selected)
         hover = bool(option.state & QStyle.StateFlag.State_MouseOver)
         painter.save()
+        # Clip custom drawing to the item even during a resize or a trip
+        # badge/height transition. Never paint over adjacent cards.
+        painter.setClipRect(option.rect, Qt.ClipOperation.IntersectClip)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
         card = QRectF(option.rect).adjusted(1, 1, -1, -5)
         painter.setPen(QPen(QColor(themed("#79a8df" if selected else "#3b495b")), 1))
@@ -47,11 +56,13 @@ class DeviceCardDelegate(QStyledItemDelegate):
             painter.setFont(strong)
             painter.setPen(QColor(themed(FG)))
             painter.drawText(QRectF(card.left()+8, card.top()+5, card.width()-78, 20),
-                             Qt.AlignmentFlag.AlignVCenter, model)
+                             Qt.AlignmentFlag.AlignVCenter,
+                             QFontMetrics(strong).elidedText(title, Qt.TextElideMode.ElideRight, int(card.width()-78)))
             painter.setFont(basic)
             painter.setPen(QColor(themed(MUTED)))
             painter.drawText(QRectF(card.left()+8, card.top()+25, card.width()-16, 17),
-                             Qt.AlignmentFlag.AlignVCenter, f"{port} · RS-232")
+                             Qt.AlignmentFlag.AlignVCenter,
+                             QFontMetrics(basic).elidedText(subtitle, Qt.TextElideMode.ElideRight, int(card.width()-16)))
             badge = QRectF(card.right()-68, card.top()+7, 60, 18)
             painter.setPen(Qt.PenStyle.NoPen)
             painter.setBrush(QColor(themed("#3c2429")))
@@ -101,10 +112,11 @@ class DeviceCardDelegate(QStyledItemDelegate):
         painter.setFont(title_font)
         painter.setPen(QColor(themed(FG)))
         painter.drawText(QRectF(text_left, card.top()+7, text_width, 21), align,
-                         QFontMetrics(title_font).elidedText(model, Qt.TextElideMode.ElideRight, int(text_width)))
+                         QFontMetrics(title_font).elidedText(title, Qt.TextElideMode.ElideRight, int(text_width)))
         painter.setFont(basic)
         painter.setPen(QColor(themed(MUTED)))
-        painter.drawText(QRectF(text_left, card.top()+31, text_width, 17), align, f"{port} · RS-232")
+        painter.drawText(QRectF(text_left, card.top()+31, text_width, 17), align,
+                         QFontMetrics(basic).elidedText(subtitle, Qt.TextElideMode.ElideRight, int(text_width)))
         painter.setPen(QColor(themed(STATUS_COLORS[kind])))
         fm = QFontMetrics(basic)
         right = card.right()-8

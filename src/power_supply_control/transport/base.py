@@ -1,4 +1,13 @@
 from abc import ABC, abstractmethod
+from enum import StrEnum
+
+
+class ConnectionInterface(StrEnum):
+    """Connection choices exposed to the application, regardless of implementation."""
+
+    RS232 = "RS-232"
+    ETHERNET = "Ethernet"
+    UART = "UART"
 
 
 class TransportError(Exception):

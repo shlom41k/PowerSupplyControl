@@ -38,6 +38,7 @@ class MemorySlotInfo:
 class OutputRange(StrEnum):
     LOW = "LOW"
     HIGH = "HIGH"
+    FIXED = "FIXED"
 
 
 class RegulationMode(StrEnum):

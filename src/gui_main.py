@@ -12,6 +12,8 @@ from PySide6.QtWidgets import QApplication
 
 from power_supply_control import __version__
 from power_supply_control.gui.demo import DEMO_PORTS, DemoTransport
+from power_supply_control.gui.demo_n5700 import DemoN5700Transport
+from power_supply_control.transport.ethernet_transport import EthernetSettings
 from power_supply_control.gui.theme import apply_theme
 from power_supply_control.gui.window import MainWindow
 from power_supply_control.sessions import DeviceManager, SessionStatus
@@ -37,7 +39,10 @@ def smoke_test(app):
             window = MainWindow(manager, lambda: DEMO_PORTS, demo=True,
                                 theme_settings=settings, log_directory=root / "logs")
             window.show()
-            session = manager.connect(SerialSettings("COM35"), allow_remote=True, display=False)
+            session = manager.connect(SerialSettings("COM35"), allow_remote=True, display=False, protect=True)
+            lan = manager.connect(EthernetSettings("192.0.2.1"), allow_remote=True,
+                                  protect=True, display=False,
+                                  ethernet_transport_factory=DemoN5700Transport)
             deadline = monotonic() + 15
             result = 1
             timer = QTimer(window)
@@ -45,10 +50,13 @@ def smoke_test(app):
             def check():
                 nonlocal result
                 snapshot = session.snapshot
+                network = lan.snapshot
                 if (snapshot.status == SessionStatus.READY and snapshot.samples >= 2
+                        and network.status == SessionStatus.READY and network.samples >= 2
+                        and len(window._device_ports) == 2
                         and manager.activity_log.status.phase == "running"):
                     result = 0
-                elif (snapshot.status == SessionStatus.ERROR
+                elif (snapshot.status == SessionStatus.ERROR or network.status == SessionStatus.ERROR
                       or manager.activity_log.status.phase == "error"
                       or monotonic() >= deadline):
                     result = 1
@@ -70,6 +78,8 @@ def main(argv=None):
     parser.add_argument("--version", action="version", version=f"PowerSupplyControl {__version__}")
     parser.add_argument("--demo", action="store_true",
                         help="Use isolated simulated instruments. Never opens real serial ports.")
+    parser.add_argument("--experimental-n5700", action="store_true",
+                        help=argparse.SUPPRESS)
     parser.add_argument("--smoke-test", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args(argv)
     if args.smoke_test:

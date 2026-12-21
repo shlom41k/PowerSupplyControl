@@ -71,6 +71,7 @@ QLineEdit#voltageInput, QLineEdit#currentInput { font-weight: 700; font-size: 19
 QLineEdit#voltageInput:disabled, QLineEdit#currentInput:disabled { color: #718194; }
 QLabel[trip="true"] { color: #ed6262; }
 QLabel#metricValue[trip="true"] { color: #ed6262; }
+QLabel#metricValue[unregulated="true"] { color: #e9bc78; }
 QLineEdit:focus { border-color: #83b8ff; }
 QLineEdit[dirty="true"] { border-color: #d6a365; }
 QComboBox QAbstractItemView { background: #253141; color: #eef2f6; selection-background-color: #37577c; border: 1px solid #46576b; }

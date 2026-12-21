@@ -1,5 +1,9 @@
 """Per-session protection settings and sampled CC timeout (no GUI dependency)."""
-from dataclasses import dataclass
+from dataclasses import dataclass, asdict
+import json
+from threading import RLock
+
+from .device_names import instrument_key, usable_serial
 from math import isfinite
 
 from .drivers.base import ControlRejected, RegulationMode
@@ -20,6 +24,54 @@ class HardwareProtection:
 
 
 @dataclass(frozen=True, slots=True)
+class UNRPolicy:
+    """Software supervision only; the instrument's hardware protections remain active."""
+    enabled: bool = True
+    timeout_ms: int = 500
+    retry_delay_ms: int = 20
+
+    def __post_init__(self):
+        if type(self.enabled) is not bool:
+            raise ControlRejected("UNR enable must be Boolean.")
+        if type(self.timeout_ms) is not int or not 0 <= self.timeout_ms <= 5000:
+            raise ControlRejected("UNR timeout must be 0–5000 ms.")
+        if type(self.retry_delay_ms) is not int or not 1 <= self.retry_delay_ms <= 1000:
+            raise ControlRejected("UNR retry delay must be 1–1000 ms.")
+
+
+class UNRPolicies:
+    """Persist only confirmed settings for instruments with a usable serial ID."""
+    def __init__(self, serialized=""):
+        self._lock = RLock()
+        self._policies = {}
+        try:
+            records = json.loads(serialized) if serialized else {}
+            if isinstance(records, dict):
+                for key, value in records.items():
+                    try:
+                        self._policies[key] = UNRPolicy(**value)
+                    except (TypeError, ValueError, ControlRejected):
+                        pass
+        except (TypeError, ValueError):
+            pass
+
+    def get(self, identity, endpoint):
+        if not usable_serial(identity):
+            return UNRPolicy()
+        with self._lock:
+            return self._policies.get(instrument_key(identity, endpoint), UNRPolicy())
+
+    def set(self, identity, endpoint, policy):
+        if usable_serial(identity):
+            with self._lock:
+                self._policies[instrument_key(identity, endpoint)] = policy
+
+    def serialize(self):
+        with self._lock:
+            return json.dumps({k: asdict(v) for k, v in self._policies.items()}, sort_keys=True)
+
+
+@dataclass(frozen=True, slots=True)
 class ProtectionStatus:
     hardware: HardwareProtection | None = None
     auto_thresholds: bool = True
@@ -27,6 +79,7 @@ class ProtectionStatus:
     cc_timeout_ms: int = 10
     trip_reason: str | None = None
     off_verified: bool = False
+    unr_policy: UNRPolicy = UNRPolicy()
 
 
 def validate_timeout(ms: int) -> int:

@@ -7,6 +7,32 @@
         "Keysight Technologies",
         "Keysight"
     ],
+    "family_capabilities": {
+        "E364xA": {
+            "memory_names": true,
+            "ocp": false,
+            "display_text": true,
+            "beep": true,
+            "ovp": true,
+            "cc_timeout": true
+        },
+        "E363xA": {
+            "memory_names": false,
+            "ocp": true,
+            "display_text": true,
+            "beep": true,
+            "ovp": true,
+            "cc_timeout": true
+        },
+        "N5700": {
+            "memory_names": false,
+            "ocp": true,
+            "display_text": false,
+            "beep": false,
+            "ovp": true,
+            "cc_timeout": true
+        }
+    },
     "devices": {
         "E3640A": {
             "family": "E364xA",
@@ -131,6 +157,246 @@
                 "HIGH": {
                     "voltage_max": 50,
                     "current_max": 4
+                }
+            }
+        },
+        "N5741A": {
+            "family": "N5700",
+            "storage_depth": 0,
+            "ranges": {
+                "FIXED": {
+                    "voltage_max": 6,
+                    "current_max": 100
+                }
+            }
+        },
+        "N5742A": {
+            "family": "N5700",
+            "storage_depth": 0,
+            "ranges": {
+                "FIXED": {
+                    "voltage_max": 8,
+                    "current_max": 90
+                }
+            }
+        },
+        "N5743A": {
+            "family": "N5700",
+            "storage_depth": 0,
+            "ranges": {
+                "FIXED": {
+                    "voltage_max": 12.5,
+                    "current_max": 60
+                }
+            }
+        },
+        "N5744A": {
+            "family": "N5700",
+            "storage_depth": 0,
+            "ranges": {
+                "FIXED": {
+                    "voltage_max": 20,
+                    "current_max": 38
+                }
+            }
+        },
+        "N5745A": {
+            "family": "N5700",
+            "storage_depth": 0,
+            "ranges": {
+                "FIXED": {
+                    "voltage_max": 30,
+                    "current_max": 25
+                }
+            }
+        },
+        "N5746A": {
+            "family": "N5700",
+            "storage_depth": 0,
+            "ranges": {
+                "FIXED": {
+                    "voltage_max": 40,
+                    "current_max": 19
+                }
+            }
+        },
+        "N5747A": {
+            "family": "N5700",
+            "storage_depth": 0,
+            "ranges": {
+                "FIXED": {
+                    "voltage_max": 60,
+                    "current_max": 12.5
+                }
+            }
+        },
+        "N5748A": {
+            "family": "N5700",
+            "storage_depth": 0,
+            "ranges": {
+                "FIXED": {
+                    "voltage_max": 80,
+                    "current_max": 9.5
+                }
+            }
+        },
+        "N5749A": {
+            "family": "N5700",
+            "storage_depth": 0,
+            "ranges": {
+                "FIXED": {
+                    "voltage_max": 100,
+                    "current_max": 7.5
+                }
+            }
+        },
+        "N5750A": {
+            "family": "N5700",
+            "storage_depth": 0,
+            "ranges": {
+                "FIXED": {
+                    "voltage_max": 150,
+                    "current_max": 5
+                }
+            }
+        },
+        "N5751A": {
+            "family": "N5700",
+            "storage_depth": 0,
+            "ranges": {
+                "FIXED": {
+                    "voltage_max": 300,
+                    "current_max": 2.5
+                }
+            }
+        },
+        "N5752A": {
+            "family": "N5700",
+            "storage_depth": 0,
+            "ranges": {
+                "FIXED": {
+                    "voltage_max": 600,
+                    "current_max": 1.3
+                }
+            }
+        },
+        "N5761A": {
+            "family": "N5700",
+            "storage_depth": 0,
+            "ranges": {
+                "FIXED": {
+                    "voltage_max": 6,
+                    "current_max": 180
+                }
+            }
+        },
+        "N5762A": {
+            "family": "N5700",
+            "storage_depth": 0,
+            "ranges": {
+                "FIXED": {
+                    "voltage_max": 8,
+                    "current_max": 165
+                }
+            }
+        },
+        "N5763A": {
+            "family": "N5700",
+            "storage_depth": 0,
+            "ranges": {
+                "FIXED": {
+                    "voltage_max": 12.5,
+                    "current_max": 120
+                }
+            }
+        },
+        "N5764A": {
+            "family": "N5700",
+            "storage_depth": 0,
+            "ranges": {
+                "FIXED": {
+                    "voltage_max": 20,
+                    "current_max": 76
+                }
+            }
+        },
+        "N5765A": {
+            "family": "N5700",
+            "storage_depth": 0,
+            "ranges": {
+                "FIXED": {
+                    "voltage_max": 30,
+                    "current_max": 50
+                }
+            }
+        },
+        "N5766A": {
+            "family": "N5700",
+            "storage_depth": 0,
+            "ranges": {
+                "FIXED": {
+                    "voltage_max": 40,
+                    "current_max": 38
+                }
+            }
+        },
+        "N5767A": {
+            "family": "N5700",
+            "storage_depth": 0,
+            "ranges": {
+                "FIXED": {
+                    "voltage_max": 60,
+                    "current_max": 25
+                }
+            }
+        },
+        "N5768A": {
+            "family": "N5700",
+            "storage_depth": 0,
+            "ranges": {
+                "FIXED": {
+                    "voltage_max": 80,
+                    "current_max": 19
+                }
+            }
+        },
+        "N5769A": {
+            "family": "N5700",
+            "storage_depth": 0,
+            "ranges": {
+                "FIXED": {
+                    "voltage_max": 100,
+                    "current_max": 15
+                }
+            }
+        },
+        "N5770A": {
+            "family": "N5700",
+            "storage_depth": 0,
+            "ranges": {
+                "FIXED": {
+                    "voltage_max": 150,
+                    "current_max": 10
+                }
+            }
+        },
+        "N5771A": {
+            "family": "N5700",
+            "storage_depth": 0,
+            "ranges": {
+                "FIXED": {
+                    "voltage_max": 300,
+                    "current_max": 5
+                }
+            }
+        },
+        "N5772A": {
+            "family": "N5700",
+            "storage_depth": 0,
+            "ranges": {
+                "FIXED": {
+                    "voltage_max": 600,
+                    "current_max": 2.5
                 }
             }
         }
