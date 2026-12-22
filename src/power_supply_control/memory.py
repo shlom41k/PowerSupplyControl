@@ -8,6 +8,11 @@ from .progress import MemoryProgress
 from .state_reader import DISPLAY_STEP_SECONDS
 
 
+# Common final setpoints after a complete memory scan (not an individual Recall).
+REFRESH_VOLTAGE = 0.0
+REFRESH_CURRENT = 0.1
+
+
 @dataclass(frozen=True, slots=True)
 class RecalledSlot:
     number: int

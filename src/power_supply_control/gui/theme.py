@@ -87,6 +87,11 @@ QScrollBar::handle:vertical { background: #42576c; border-radius: 4px; min-heigh
 QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical { height: 0; }
 QTableWidget { background: #151c25; alternate-background-color: #1b2531; gridline-color: #303d4c; border: 1px solid #344151; border-radius: 5px; }
 QTableWidget::item:selected { background: #294a70; color: #eef2f6; }
+QComboBox[profileSelection="row"], QDoubleSpinBox[profileSelection="row"], QLineEdit[profileSelection="row"] { background: #294a70; border-color: #75a5df; }
+QComboBox[profileSelection="active"], QDoubleSpinBox[profileSelection="active"], QLineEdit[profileSelection="active"] { background: #3d6493; color: #f3f7fc; border-color: #83b8ff; }
+QDoubleSpinBox[profileSelection="row"]:disabled, QLineEdit[profileSelection="row"]:disabled,
+QDoubleSpinBox[profileSelection="active"]:disabled, QLineEdit[profileSelection="active"]:disabled { background: #283646; color: #a0afbf; }
+QDoubleSpinBox QLineEdit[profileSelection="row"], QDoubleSpinBox QLineEdit[profileSelection="active"] { border-color: transparent; }
 QHeaderView::section { background: #263342; color: #b6c5d6; padding: 6px; border: 0; border-right: 1px solid #344151; font-weight: 600; }
 QCheckBox { spacing: 7px; }
 QRadioButton { spacing: 5px; }

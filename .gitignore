@@ -11,6 +11,9 @@ dist/
 # Daily journals contain user measurement data.
 logs/
 
+# User-created output profiles (tracked examples live in examples/output_profiles/).
+/profiles/
+
 # Locally created environments, Python tools and generated release metadata.
 venv/
 .env

@@ -1,6 +1,7 @@
 """Build a native one-file PowerSupplyControl application using PyInstaller.
 
-Use Python 3.14. Run on Windows to produce a Windows EXE; Linux builds are
+Use Python 3.14 (the CI baseline) or 3.15 with compatible installed
+dependencies. Run on Windows to produce a Windows EXE; Linux builds are
 native Linux binaries for development/smoke testing only.
 """
 from datetime import datetime
@@ -68,8 +69,8 @@ def windows_version_resource(path, commit, date):
 
 
 def build():
-    if sys.version_info[:2] != (3, 14):
-        raise SystemExit("Build with Python 3.14, matching the tested release environment.")
+    if sys.version_info[:2] not in ((3, 14), (3, 15)):
+        raise SystemExit("Build with Python 3.14 or 3.15. CI uses Python 3.14.")
     commit, date = build_metadata()
     # Optional build metadata; no Git repo is required for a local source build.
     (PACKAGE / "_build_info.py").write_text(

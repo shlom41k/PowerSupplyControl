@@ -1,0 +1,51 @@
+{
+  "format": "PowerSupplyControl.output-profile",
+  "version": 1,
+  "profile_type": "custom_profile",
+  "channels": [
+    null
+  ],
+  "cycles": 3,
+  "continuous": false,
+  "record_graphs": true,
+  "steps": [
+    {
+      "output_enabled": true,
+      "duration_s": 2.0,
+      "settings": [
+        {
+          "channel": null,
+          "voltage_v": 1.0,
+          "current_limit_a": 0.1
+        }
+      ]
+    },
+    {
+      "output_enabled": true,
+      "duration_s": 2.0,
+      "settings": [
+        {
+          "channel": null,
+          "voltage_v": 2.0,
+          "current_limit_a": 0.1
+        }
+      ]
+    },
+    {
+      "output_enabled": true,
+      "duration_s": 2.0,
+      "settings": [
+        {
+          "channel": null,
+          "voltage_v": 1.0,
+          "current_limit_a": 0.1
+        }
+      ]
+    },
+    {
+      "output_enabled": false,
+      "duration_s": 1.0,
+      "settings": []
+    }
+  ]
+}

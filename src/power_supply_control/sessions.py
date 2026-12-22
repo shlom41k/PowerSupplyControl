@@ -1,6 +1,8 @@
 """Persistent, independent device sessions; no Qt dependency."""
 
 from concurrent.futures import Future
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import asdict, dataclass, replace
 from datetime import datetime, timezone
 from enum import StrEnum
@@ -21,7 +23,8 @@ from .drivers.base import (
 )
 from .drivers.factory import create_driver
 from .identity import DeviceIdentity
-from .memory import ConfigurationObservation, RecalledSlot, list_memory, recall_slots
+from .memory import (ConfigurationObservation, RecalledSlot, list_memory, recall_slots,
+                     REFRESH_VOLTAGE, REFRESH_CURRENT)
 from .protection import CCMonitor, HardwareProtection, ProtectionStatus, UNRPolicy, validate_timeout
 from .progress import MemoryProgress, ReadingProgress
 from .recording import Recording
@@ -149,6 +152,11 @@ class _PollInterrupted(Exception):
     """Yield between complete SCPI transactions for a waiting OFF command."""
 
 
+# The token is private to a coordinator's submission context, not to the
+# instrument worker. Every driver operation still goes through the same queue.
+_profile_access = ContextVar("psc_profile_access", default=None)
+
+
 class DeviceSession:
     """One owner thread for the transport, driver and all instrument operations.
 
@@ -185,9 +193,11 @@ class DeviceSession:
         if protect:
             self._snapshot = replace(self._snapshot, protection=
                 replace(previous_protection, hardware=None, off_verified=False) if previous_protection else ProtectionStatus())
+        self._dual = None
         self._stop = False
         self._request: _Request | None = None
         self._running = False
+        self._profile_token = None
         self._protection_uncertain = False
         self._expected_control = None
         self._failure_event = None
@@ -205,7 +215,26 @@ class DeviceSession:
     @property
     def snapshot(self) -> SessionSnapshot:
         with self._condition:
-            return self._snapshot
+            return self._dual.snapshot() if self._dual else self._snapshot
+
+    @property
+    def channel_views(self):
+        with self._condition:
+            return self._dual.views if self._dual else ()
+
+    def channel_view(self, channel):
+        return next(v for v in self.channel_views if v.channel_id == channel)
+
+    def channel_snapshot(self, channel):
+        with self._condition:
+            if not self._dual:
+                raise SessionUnavailable("No multi-channel controller.")
+            return self._dual.snapshot(channel)
+
+    @property
+    def instrument_observation(self):
+        with self._condition:
+            return self._dual.observed if self._dual else None
 
     @property
     def alive(self) -> bool:
@@ -223,6 +252,8 @@ class DeviceSession:
         """Change local metadata only; do not queue or send a SCPI operation."""
         alias = normalize_name(alias)
         with self._condition:
+            if self._dual:
+                return self._dual.set_alias(alias)
             before = self._snapshot
             if before.status != SessionStatus.READY or before.identity is None:
                 raise SessionUnavailable("The instrument is no longer connected.")
@@ -233,6 +264,8 @@ class DeviceSession:
 
     def _log_context(self, event="session_context"):
         with self._condition:
+            if self._dual:
+                return self._dual.log_context()
             s = self._snapshot
             connection = ({"host": self.settings.network.host, "tcp_port": self.settings.network.port}
                           if isinstance(self.settings, NetworkSessionSettings) else
@@ -319,10 +352,73 @@ class DeviceSession:
     def _progress(self, event: ReadingProgress | MemoryProgress) -> None:
         self._publish(progress=event)
 
+    @property
+    def profile_reserved(self) -> bool:
+        with self._condition:
+            return self._profile_token is not None
+
+    def reserve_profile(self):
+        """Exclusive physical-session ownership for an output profile."""
+        with self._condition:
+            controller = self._dual or self
+            snap = self.snapshot
+            if (not self._protect or self._stop or snap.status != SessionStatus.READY
+                    or snap.operation is not None or snap.verification_pending
+                    or controller._request is not None or controller._running
+                    or self._profile_token is not None):
+                raise SessionBusy("Power profile requires an idle, protected READY session.")
+            self._profile_token = object()
+            return self._profile_token
+
+    @contextmanager
+    def profile_access(self, token):
+        with self._condition:
+            if self._profile_token is None or self._profile_token is not token:
+                raise SessionBusy("Profile no longer owns this session.")
+        context = _profile_access.set(token)
+        try:
+            yield
+        finally:
+            _profile_access.reset(context)
+
+    def _check_profile_access(self):
+        # Caller holds the physical session condition lock.
+        if self._profile_token is not None and _profile_access.get() is not self._profile_token:
+            raise SessionBusy("Output profile owns this instrument. Stop the profile first.")
+
+    def release_profile(self, token):
+        with self._condition:
+            if self._profile_token is not token:
+                raise SessionBusy("Invalid profile reservation.")
+            self._profile_token = None
+            self._condition.notify_all()
+
+    def cancel_profile_queued(self, token, future):
+        """Remove only this profile's not-yet-dispatched command atomically."""
+        with self._condition:
+            if self._profile_token is not token:
+                return False
+            controller = self._dual or self
+            pending = controller._request
+            if pending is None or (pending[4] if self._dual else pending.future) is not future:
+                return False  # already dispatched; wait for bounded completion
+            controller._request = None
+            if self._dual:
+                controller.status(operation=None, progress=None)
+                controller.log("command_result", channel=pending[0], command=pending[1], outcome="cancelled")
+            else:
+                self._publish(operation=None, progress=None)
+                self._log("command_result", command=pending.name, command_id=pending.command_id, outcome="cancelled")
+        future.cancel()
+        return True
+
     def request_disconnect(self) -> None:
         """Stop after the currently executing bounded operation; cancel queued work."""
         pending = None
         with self._condition:
+            self._check_profile_access()
+            if self._dual:
+                return self._dual.request_disconnect()
             if self._snapshot.status in (SessionStatus.ERROR, SessionStatus.DISCONNECTED):
                 return
             if not self._stop:
@@ -343,9 +439,12 @@ class DeviceSession:
     def _submit(self, name: str, fn: Callable[[PowerSupplyDriver], _Result], *, start_capture=False,
                 parameters=None) -> Future:
         with self._condition:
+            if self._dual:
+                raise ControlRejected("Select an individual channel for this instrument.")
             command_id = uuid4().hex
             self._log("command_requested", command=name, command_id=command_id, parameters=parameters or {})
             try:
+                self._check_profile_access()
                 if self._stop or self._snapshot.status != SessionStatus.READY:
                     raise SessionUnavailable(f"{self.settings.port}: session is not READY.")
                 if (self._protect and self._snapshot.protection.trip_reason and
@@ -428,6 +527,13 @@ class DeviceSession:
             raise ControlRejected("Protection not enabled for this session.")
         return self._submit("Read hardware protection",
                             lambda d: _Result(value=self._read_protection(d)))
+
+    def validate_profile_voltage_window(self, minimum, maximum):
+        """Read dynamic N5700 voltage limits without changing any settings."""
+        def run(d):
+            d.validate_profile_voltage_window(minimum, maximum, self.snapshot.protection.hardware)
+            return _Result(value=True)
+        return self._submit("Validate profile voltage window", run)
 
     def _observe(self, d, state, *, sampled=True):
         if not self._protect:
@@ -733,15 +839,15 @@ class DeviceSession:
                                     display=display, on_progress=self._progress,
                                     on_slot=completed, before_slot=before_slot, settings_only=self._protect))
         # Every recalled slot was verified OFF. Do not enable the output.
-        self._publish(operation="Set voltage to zero", progress=None)
-        # Guard the final zero-voltage write against unexpected controls again,
+        self._publish(operation="Set 0 V / 0.1 A", progress=None)
+        # Guard the final setpoint write against unexpected controls again,
         # but read only controls before it; final verification is still strict.
         before = d.read_recalled_settings() if self._protect else None
         if before is not None:
             self._observe(d, before, sampled=False)
             if self.snapshot.protection.trip_reason:
                 raise ControlRejected("Refresh stopped: protection tripped.")
-        state = d.set_setpoints(voltage=0.0, expected_output=False,
+        state = d.set_setpoints(voltage=REFRESH_VOLTAGE, current=REFRESH_CURRENT, expected_output=False,
                                 expected_range=result[-1].state.output_range,
                                 verified_before=before)
         return _Result(value=result, state=state)
@@ -1056,6 +1162,19 @@ class DeviceSession:
                 with self._condition:
                     if self._stop:
                         return
+                if device.profile.family == "E364xA_DUAL":
+                    # Route only the validated model, on this existing serial
+                    # connection. Never instantiate the legacy single-output driver.
+                    from .drivers.keysight_e3648 import KeysightE3648Driver
+                    from .multichannel_session import DualChannelController
+                    driver = KeysightE3648Driver(transport, device.profile)
+                    with self._condition:
+                        if self._stop:
+                            return
+                        self._dual = DualChannelController(self, device.identity, device.profile,
+                            simulated=getattr(transport, "is_simulation", False))
+                    self._dual.run(driver)
+                    return
                 try:
                     driver = create_driver(transport, device.profile)
                     driver.monitor_protection = self._protect
@@ -1095,20 +1214,23 @@ class DeviceSession:
         except Exception as exc:
             error = f"{type(exc).__name__}: {exc}"
         finally:
-            # A poll can fail with a user command pending. Fail/cancel that Future
-            # without executing it; no automatic reconnect or deferred replay.
-            with self._condition:
-                self._stop = True
-                pending, self._request = self._request, None
-                self._running = False
-                self._publish(status=SessionStatus.ERROR if error else SessionStatus.DISCONNECTED,
-                              state=None, operation=None, progress=None, error=error)
-            if pending is not None:
-                self._log("command_result", command=pending.name, command_id=pending.command_id,
-                          outcome="cancelled", error=error or "Session closed before command execution.")
-                if pending.future.set_running_or_notify_cancel():
-                    pending.future.set_exception(SessionUnavailable(
-                        error or "Session closed before command execution."))
+            if self._dual:
+                self._dual.finish(error)
+            else:
+                # A poll can fail with a user command pending. Fail/cancel that Future
+                # without executing it; no automatic reconnect or deferred replay.
+                with self._condition:
+                    self._stop = True
+                    pending, self._request = self._request, None
+                    self._running = False
+                    self._publish(status=SessionStatus.ERROR if error else SessionStatus.DISCONNECTED,
+                                  state=None, operation=None, progress=None, error=error)
+                if pending is not None:
+                    self._log("command_result", command=pending.name, command_id=pending.command_id,
+                              outcome="cancelled", error=error or "Session closed before command execution.")
+                    if pending.future.set_running_or_notify_cancel():
+                        pending.future.set_exception(SessionUnavailable(
+                            error or "Session closed before command execution."))
 
 
 class DeviceManager:
@@ -1210,8 +1332,10 @@ class DeviceManager:
     def request_close(self) -> None:
         """Non-blocking shutdown initiation; GUI may poll snapshots/alive thereafter."""
         with self._lock:
-            self._closed = True
             sessions = tuple(self._sessions.values())
+            if any(session.profile_reserved for session in sessions):
+                raise SessionBusy("Stop active output profiles before closing sessions.")
+            self._closed = True
         for session in sessions:
             session.request_disconnect()
 

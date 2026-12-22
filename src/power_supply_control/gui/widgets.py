@@ -11,6 +11,9 @@ from .theme import FG, MUTED, BLUE, GREEN, OFF_RED, BUSY_ORANGE, UNKNOWN_GRAY, t
 DEVICE_ROLE = Qt.ItemDataRole.UserRole + 1
 TRIP_ROLE = Qt.ItemDataRole.UserRole + 2
 ALIAS_ROLE = Qt.ItemDataRole.UserRole + 3
+CHANNEL_ID_ROLE = Qt.ItemDataRole.UserRole + 4
+CHANNEL_DATA_ROLE = Qt.ItemDataRole.UserRole + 5
+GROUP_HEADER_ROLE = Qt.ItemDataRole.UserRole + 6
 CONFIG_ROLE = Qt.ItemDataRole.UserRole + 1
 STATUS_COLORS = {"on": GREEN, "off": OFF_RED, "busy": BUSY_ORANGE, "unknown": UNKNOWN_GRAY}
 
@@ -23,9 +26,57 @@ def compact_button(widget):
 
 class DeviceCardDelegate(QStyledItemDelegate):
     def sizeHint(self, option, index):
+        if index.data(CHANNEL_ID_ROLE):
+            return QSize(0, 55)
+        if index.data(GROUP_HEADER_ROLE):
+            return QSize(0, 83)
         return QSize(0, 112 if index.data(TRIP_ROLE) else 83)
 
+    def _paint_channel(self, painter, option, data):
+        title, mode, voltage, current, last = data
+        selected = bool(option.state & QStyle.StateFlag.State_Selected)
+        painter.save()
+        painter.setClipRect(option.rect, Qt.ClipOperation.IntersectClip)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        group = QRectF(option.rect).adjusted(1, 0, -1, 0)
+        painter.setPen(QPen(QColor(themed("#3b495b")), 1))
+        painter.setBrush(QColor(themed("#202c39")))
+        painter.drawRect(group)
+        # Connect rows visually to the group header; nested cards remain
+        # individually selectable and keyboard accessible.
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(QColor(themed("#202c39")))
+        painter.drawRect(group.adjusted(1, -1, -1, -1 if last else 1))
+        child = group.adjusted(8, 2, -8, -5 if last else -3)
+        painter.setPen(QPen(QColor(themed("#79a8df" if selected else "#46576b")), 1))
+        painter.setBrush(QColor(themed("#29405a" if selected else "#19212b")))
+        painter.drawRoundedRect(child, 5, 5)
+        base = QFont(option.font)
+        strong = QFont(base)
+        strong.setWeight(QFont.Weight.Bold)
+        painter.setFont(strong)
+        painter.setPen(QColor(themed(FG)))
+        w = max(1, int(child.width()) - 48)
+        painter.drawText(QRectF(child.left()+7, child.top()+4, w, 19),
+                         Qt.AlignmentFlag.AlignVCenter,
+                         QFontMetrics(strong).elidedText(title, Qt.TextElideMode.ElideRight, w))
+        painter.setPen(QColor(themed(GREEN if mode in ("CV", "CC") else OFF_RED if mode == "TRIPPED" else MUTED)))
+        painter.drawText(QRectF(child.right()-53, child.top()+4, 46, 19),
+                         Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter, mode)
+        painter.setFont(base)
+        painter.setPen(QColor(themed(BLUE)))
+        painter.drawText(QRectF(child.left()+7, child.top()+24, child.width()/2-8, 17),
+                         Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, voltage)
+        painter.setPen(QColor(themed(GREEN)))
+        painter.drawText(QRectF(child.left()+child.width()/2, child.top()+24, child.width()/2-7, 17),
+                         Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter, current)
+        painter.restore()
+
     def paint(self, painter, option, index):
+        channel = index.data(CHANNEL_DATA_ROLE)
+        if channel:
+            self._paint_channel(painter, option, channel)
+            return
         data = index.data(DEVICE_ROLE)
         if not data:
             super().paint(painter, option, index)
@@ -43,10 +94,15 @@ class DeviceCardDelegate(QStyledItemDelegate):
         # badge/height transition. Never paint over adjacent cards.
         painter.setClipRect(option.rect, Qt.ClipOperation.IntersectClip)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-        card = QRectF(option.rect).adjusted(1, 1, -1, -5)
+        group_header = bool(index.data(GROUP_HEADER_ROLE))
+        card = QRectF(option.rect).adjusted(1, 1, -1, 0 if group_header else -5)
         painter.setPen(QPen(QColor(themed("#79a8df" if selected else "#3b495b")), 1))
         painter.setBrush(QColor(themed("#29405a" if selected else "#293849" if hover else "#202c39")))
         painter.drawRoundedRect(card, 6, 6)
+        if group_header:
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(QColor(themed("#202c39")))
+            painter.drawRect(card.adjusted(1, card.height()-8, -1, 1))
         trip = index.data(TRIP_ROLE)
         if trip:
             reason, detail, confirmed = trip

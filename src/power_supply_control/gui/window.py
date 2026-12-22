@@ -26,8 +26,9 @@ from ..ethernet_probe import identify_ethernet, identify_demo_ethernet
 from .demo_n5700 import DemoN5700Transport
 from ..transport.serial_transport import SerialSettings, list_ports
 from .plot import GraphPanel, ArchiveDialog
+from .output_profiles import OutputProfilesDialog
 from .theme import set_property, apply_theme, current_theme
-from .widgets import (CONFIG_ROLE, DEVICE_ROLE, TRIP_ROLE, ALIAS_ROLE, ConfigurationCombo, DeviceCardDelegate,
+from .widgets import (CONFIG_ROLE, DEVICE_ROLE, TRIP_ROLE, ALIAS_ROLE, CHANNEL_ID_ROLE, CHANNEL_DATA_ROLE, GROUP_HEADER_ROLE, ConfigurationCombo, DeviceCardDelegate,
                       ElidedLabel, MetricLabel, OutputIndicator, PowerButton, compact_button, action_icon)
 
 
@@ -254,7 +255,9 @@ class MainWindow(QMainWindow):
         self._port_cache = ()
         self._port_error = None
         self._device_ports = ()
+        self._device_rows = ()
         self._selected = None
+        self._selected_channel = None
         self._selected_session = None
         self._draft_dirty = False
         self._protection_dirty = False
@@ -265,6 +268,8 @@ class MainWindow(QMainWindow):
         self._presentation_profile = None
         self._archives = {}
         self._archive_dialog = None
+        self._profile_dialog = None
+        self._profile_close_pending = False
         self._pending = {}
         self._tasks = {}
         self._snapshots = {}
@@ -311,16 +316,18 @@ class MainWindow(QMainWindow):
             demo_label = label("DEMO", "warning")
             demo_label.setToolTip("Simulated instruments only")
             title_row.addWidget(demo_label)
-        title_row.addSpacing(24)
+        title_row.addSpacing(12)
         self.archives_button = button("Offline recordings", self.open_archives)
         self.archives_button.setAccessibleDescription("Review disconnected recordings or open a measurement CSV.")
         title_row.addWidget(self.archives_button)
+        self.profiles_button = button("Output profiles", self.open_profiles)
+        title_row.addWidget(self.profiles_button)
         title_row.addStretch()
         self.auto_refresh = QCheckBox("Auto-refresh on connect")
         self.auto_refresh.setChecked(True)
         self.auto_refresh.setToolTip("Enabled by default. Skipped when output is ON or protection is tripped. Before each Connect, verify that the selected instrument "
-                                     "has NO load or external relay/trigger wiring. Recall may briefly energize its output. "
-                                     "After successful scan: 0 V, output OFF. Uncheck to connect without recalls.")
+                                     "has NO load or external relay/trigger wiring (on ALL channels). Recall may briefly energize outputs. "
+                                     "After successful scan: 0 V / 0.1 A on all channels, output OFF. Uncheck to connect without recalls.")
         title_row.addWidget(self.auto_refresh)
         self.auto_refresh_warning = label("⚠", "warning")
         self.auto_refresh_warning.setToolTip(self.auto_refresh.toolTip())
@@ -510,9 +517,15 @@ class MainWindow(QMainWindow):
         header = QHBoxLayout()
         header.setSpacing(6)
         self.model_label = label("", "deviceTitle")
+        self.channel_label = label("", "muted")
+        self.channel_label.hide()
         self.metadata = ElidedLabel()
         self.firmware_label = ElidedLabel()
-        header.addWidget(self.model_label, 0, Qt.AlignmentFlag.AlignVCenter)
+        title_column = QVBoxLayout()
+        title_column.setSpacing(0)
+        title_column.addWidget(self.model_label)
+        title_column.addWidget(self.channel_label)
+        header.addLayout(title_column)
         divider = QFrame()
         divider.setObjectName("deviceDivider")
         divider.setFixedWidth(1)
@@ -601,7 +614,8 @@ class MainWindow(QMainWindow):
         self.memory_card = memory
         mem.setContentsMargins(7, 10, 7, 10)
         mem.setSpacing(5)
-        mem.addWidget(label("Saved configurations", "section"))
+        self.memory_title = label("Saved configurations", "section")
+        mem.addWidget(self.memory_title)
         self.memory_slot = ConfigurationCombo()
         self.memory_slot.setObjectName("memorySlot")
         self.memory_slot.currentIndexChanged.connect(self._update_controls)
@@ -940,8 +954,15 @@ class MainWindow(QMainWindow):
     def reset_trip(self):
         try:
             session, _ = self._require(off=True)
-            if self._confirm("Reset trip", "Remove the fault cause and any external voltage/current source. "
-                             "Confirm the bench is safe. Output will remain OFF."):
+            dual = getattr(session, "channel_id", None)
+            message = ("Remove the fault cause and disconnect BOTH loads and external sources. "
+                       "Clearing hardware OVP may briefly energize the outputs; both will be commanded OFF."
+                       if dual else "Remove the fault cause and any external voltage/current source. "
+                       "Confirm the bench is safe. Output will remain OFF.")
+            if self._confirm("Reset trip", message):
+                again, _ = self._require(off=True)
+                if again is not session:
+                    raise ValueError("Selected session changed; reset cancelled.")
                 self._submit(session, "Reset trip", session.reset_trip, reset_fields=True)
         except Exception as exc:
             self._notify(str(exc), True)
@@ -1031,6 +1052,8 @@ class MainWindow(QMainWindow):
             self.theme_settings.setValue("appearance", mode)
             self.theme_settings.sync()
         self._update_action_icons()
+        if self._profile_dialog is not None:
+            self._profile_dialog.apply_theme()
         if self.power_button._appearance:
             text, kind, _ = self.power_button._appearance
             self.power_button.update_appearance(text, kind)
@@ -1041,6 +1064,7 @@ class MainWindow(QMainWindow):
         self.devices.viewport().update()
         self.memory_slot.update()
         self.memory_slot.view().viewport().update()
+        self._update_controls()
 
     def _notify(self, text, error=False):
         if error:
@@ -1184,8 +1208,9 @@ class MainWindow(QMainWindow):
             return None
         # The session may have been replaced after the last GUI tick.
         try:
-            if self.manager.get(snapshot.port) is session:
-                return session
+            owner = getattr(session, "physical_session", session)
+            if self.manager.get(snapshot.port) is owner and not self._profile_owns(owner):
+                return owner
         except SessionUnavailable:
             pass
         return None
@@ -1306,6 +1331,8 @@ class MainWindow(QMainWindow):
 
     def disconnect_port(self, port):
         try:
+            if self._profile_owns(self.manager.get(port)):
+                raise ValueError("Stop the output profile before disconnecting this instrument.")
             self.manager.disconnect(port)
             self._notify(f"{port}: disconnect requested; output is not automatically disabled.")
             self.tick()
@@ -1353,15 +1380,23 @@ class MainWindow(QMainWindow):
     def _selection_changed(self, *_):
         item = self.devices.currentItem()
         port = item.data(Qt.ItemDataRole.UserRole) if item else None
-        selected_session = self.manager.get(port) if port else None
+        channel = item.data(CHANNEL_ID_ROLE) if item else None
+        owner = self.manager.get(port) if port else None
+        selected_session = owner.channel_view(channel) if owner and channel else owner
+        if owner and not channel and getattr(owner, "channel_views", ()):
+            selected_session = owner.channel_views[0]
+            channel = selected_session.channel_id
         if port != self._selected or selected_session is not self._selected_session:
+            old_port = self._selected
             self._selected = port
+            self._selected_channel = channel
             self._selected_session = selected_session
             self._draft_dirty = False
             self._protection_dirty = self._cc_dirty = False
-            self._memory_key = None
+            if old_port != port:
+                self._memory_key = None
             self.unloaded.blockSignals(True)
-            self.unloaded.setChecked(selected_session in self._unloaded_sessions)
+            self.unloaded.setChecked(owner in self._unloaded_sessions)
             self.unloaded.blockSignals(False)
             self._render_selected()
 
@@ -1375,6 +1410,24 @@ class MainWindow(QMainWindow):
             return
         snapshot = session.snapshot
         if snapshot.status != SessionStatus.READY or snapshot.identity is None:
+            return
+        channel = item.data(CHANNEL_ID_ROLE)
+        if channel:
+            view = session.channel_view(channel)
+            menu = QMenu(self)
+            rename = menu.addAction("Rename channel…")
+            reset = menu.addAction("Restore channel name")
+            reset.setEnabled(view.channel_alias is not None)
+            action = menu.exec(self.devices.viewport().mapToGlobal(pos))
+            if action == rename:
+                text, accepted = QInputDialog.getText(
+                    self, "Rename channel", f"CH{channel} name:", QLineEdit.EchoMode.Normal,
+                    view.channel_alias or "")
+                if accepted:
+                    self._set_channel_alias(view, text)
+            elif action == reset:
+                self._set_channel_alias(view, None)
+            menu.deleteLater()
             return
         menu = QMenu(self)
         rename = menu.addAction("Rename instrument…")
@@ -1448,6 +1501,8 @@ class MainWindow(QMainWindow):
         measured_now = usable and not s.verification_pending
         voltage = f"{measured(s.state.measured_voltage)} V" if measured_now else "—"
         current = f"{measured(s.state.measured_current)} A" if measured_now else "—"
+        if item.data(GROUP_HEADER_ROLE):
+            voltage = current = ""
         trip_data = None
         if s.protection and s.protection.trip_reason:
             reason = s.protection.trip_reason
@@ -1474,34 +1529,94 @@ class MainWindow(QMainWindow):
             item.setText(f"{title}\n{subtitle}\n{status}   {voltage}   {current}" +
                          (f"\n{trip_data[0]}\n{trip_data[1]}" if trip_data else ""))
 
+    def _channel_alias_key(self, view):
+        if self.demo:
+            return f"demo_channel_alias/{view.settings.port}/{view.channel_id}"
+        from hashlib import sha256
+        s = view.snapshot
+        key = sha256(instrument_key(s.identity, s.port).encode("utf-8")).hexdigest()
+        return f"channel_alias/{key}/{view.channel_id}"
+
+    def _set_channel_alias(self, view, text):
+        try:
+            name = normalize_name(text)
+            if view.snapshot.status != SessionStatus.READY:
+                raise ValueError("Instrument disconnected.")
+            view.channel_alias = name
+            if self.theme_settings is not None:
+                self.theme_settings.setValue(self._channel_alias_key(view), name or "")
+                self.theme_settings.sync()
+            self.tick()
+        except Exception as exc:
+            self._notify(str(exc), True)
+
+    def _update_channel_card(self, item, view):
+        s = view.snapshot
+        usable = self._usable(s) and not s.verification_pending
+        v = f"{measured(s.state.measured_voltage)} V" if usable else "—"
+        i = f"{measured(s.state.measured_current)} A" if usable else "—"
+        mode = "TRIPPED" if s.protection and s.protection.trip_reason else s.state.regulation_mode.value if usable else "—"
+        last = view is view.physical_session.channel_views[-1]
+        data = (view.channel_name, mode, v, i, last)
+        if item.data(CHANNEL_DATA_ROLE) != data:
+            item.setData(CHANNEL_DATA_ROLE, data)
+            item.setText(f"{view.channel_name}   {mode}\n{v}    {i}")
+        item.setSizeHint(QSize(0, 55))
+
     def _reconcile_devices(self, snapshots):
         ready = tuple(s.port for s in snapshots if s.status == SessionStatus.READY)
-        rebuilding = ready != self._device_ports
+        rows = []
+        for port in ready:
+            owner = self.manager.get(port)
+            views = getattr(owner, "channel_views", ())
+            if views:
+                rows.append((port, None, True))
+                rows.extend((port, view.channel_id, False) for view in views)
+            else:
+                rows.append((port, None, False))
+        rows = tuple(rows)
+        rebuilding = rows != self._device_rows
         if rebuilding:
-            previous = self._selected
+            previous = (self._selected, self._selected_channel)
             signals = self.devices.blockSignals(True)
             updates = self.devices.updatesEnabled()
             self.devices.setUpdatesEnabled(False)
             try:
                 self.devices.clear()
-                for port in ready:
+                for port, channel, header in rows:
                     item = QListWidgetItem()
                     item.setData(Qt.ItemDataRole.UserRole, port)
-                    item.setSizeHint(QSize(0, 83))
-                    # Populate all roles and the real height before insertion:
-                    # the delegate never sees an unfinished placeholder row.
-                    self._update_device_card(item, self._snapshots[port])
+                    item.setData(CHANNEL_ID_ROLE, channel)
+                    item.setData(GROUP_HEADER_ROLE, header)
+                    if header:
+                        item.setFlags(item.flags() & ~Qt.ItemFlag.ItemIsSelectable)
+                    if channel:
+                        view = self.manager.get(port).channel_view(channel)
+                        if self.theme_settings is not None:
+                            view.channel_alias = normalize_name(self.theme_settings.value(
+                                self._channel_alias_key(view), "", type=str))
+                        self._update_channel_card(item, view)
+                    else:
+                        item.setSizeHint(QSize(0, 83))
+                        self._update_device_card(item, self._snapshots[port])
                     self.devices.addItem(item)
                 self._device_ports = ready
-                if ready:
-                    self.devices.setCurrentRow(ready.index(previous) if previous in ready else 0)
+                self._device_rows = rows
+                selectable = [i for i, (port, channel, header) in enumerate(rows) if not header]
+                if selectable:
+                    row = next((i for i in selectable if rows[i][:2] == previous), selectable[0])
+                    self.devices.setCurrentRow(row)
                 self._fit_devices_height()
             finally:
                 self.devices.blockSignals(signals)
                 self.devices.setUpdatesEnabled(updates)
         else:
-            for row, port in enumerate(ready):
-                self._update_device_card(self.devices.item(row), self._snapshots[port])
+            for row, (port, channel, header) in enumerate(rows):
+                item = self.devices.item(row)
+                if channel:
+                    self._update_channel_card(item, self.manager.get(port).channel_view(channel))
+                else:
+                    self._update_device_card(item, self._snapshots[port])
             self._fit_devices_height()
         self.empty_devices.setVisible(not ready)
         self.connection_count.setText(f"{len(ready)} device{'s' if len(ready) != 1 else ''} connected")
@@ -1517,10 +1632,11 @@ class MainWindow(QMainWindow):
     def _unloaded_changed(self, checked):
         session = self._session()
         if session is not None:
+            owner = getattr(session, "physical_session", session)
             if checked:
-                self._unloaded_sessions.add(session)
+                self._unloaded_sessions.add(owner)
             else:
-                self._unloaded_sessions.discard(session)
+                self._unloaded_sessions.discard(owner)
         self._update_controls()
 
     def clear_connection_errors(self):
@@ -1571,14 +1687,38 @@ class MainWindow(QMainWindow):
         limit = max(self.MAX_AGE_SECONDS, session.poll_interval*1.5)
         return self._age(s) <= limit
 
+    def _profile_owns(self, session):
+        owner = getattr(session, "physical_session", session)
+        return owner is not None and (getattr(owner, "profile_reserved", False)
+            or (self._profile_dialog is not None and self._profile_dialog.owns(owner)))
+
+    def _on_profile_start(self, owner):
+        # A profile can energize the load even if an entire short cycle falls
+        # between GUI ticks. Revoke the prior memory-recall authorization.
+        self._unloaded_sessions.discard(owner)
+        selected = self._session()
+        if getattr(selected, "physical_session", selected) is owner:
+            self.unloaded.setChecked(False)
+            self._draft_dirty = False
+
+    def open_profiles(self):
+        if self._closing or self._profile_close_pending:
+            return
+        if self._profile_dialog is None:
+            self._profile_dialog = OutputProfilesDialog(self, self.manager, self._notify,
+                                                         on_start=self._on_profile_start)
+        self._profile_dialog.show_for(self._session())
+
     def open_archives(self):
         entries = [value for session, value in self._archives.items() if session.recording.status()[1] or session.recording.event_count()]
         for snapshot in self.manager.snapshots():
             if snapshot.status == SessionStatus.READY:
                 session = self.manager.get(snapshot.port)
-                running, count, _ = session.recording.status()
-                if not running and (count or session.recording.event_count()):
-                    entries.append((session, snapshot.identity.model, snapshot.port))
+                for view in (getattr(session, "channel_views", ()) or (session,)):
+                    running, count, _ = view.recording.status()
+                    if not running and (count or view.recording.event_count()):
+                        suffix = f"-CH{view.channel_id}" if hasattr(view, "channel_id") else ""
+                        entries.append((view, snapshot.identity.model, snapshot.port + suffix))
         if self._archive_dialog is None:
             self._archive_dialog = ArchiveDialog(self, notify=self._notify)
         self._archive_dialog.set_entries(entries)
@@ -1617,7 +1757,7 @@ class MainWindow(QMainWindow):
                 suffix = (
                     " (stored content cannot be independently read)" if pending.action == "Save"
                     else " · check instrument" if pending.action in ("Say Hello", "Say BEEP")
-                    else " · 0 V setpoint / output OFF verified" if pending.action == "Refresh configurations"
+                    else " · 0 V / 0.1 A / output OFF verified" if pending.action == "Refresh configurations"
                     else " · software policy applied" if pending.action == "Set CC protection"
                     else " · verified by readback"
                 )
@@ -1638,8 +1778,11 @@ class MainWindow(QMainWindow):
                 if s.status in (SessionStatus.ERROR, SessionStatus.DISCONNECTED):
                     self._unloaded_sessions.discard(session)
                     self._auto_threshold_preferences.pop(session, None)
-                    if session.recording.status()[1] or session.recording.event_count():
-                        self._archives[session] = (session, s.identity.model if s.identity else "Unknown", s.port)
+                    for view in (getattr(session, "channel_views", ()) or (session,)):
+                        self._auto_threshold_preferences.pop(view, None)
+                        if view.recording.status()[1] or view.recording.event_count():
+                            suffix = f"-CH{view.channel_id}" if hasattr(view, "channel_id") else ""
+                            self._archives[view] = (view, s.identity.model if s.identity else "Unknown", s.port + suffix)
                 if s.status == SessionStatus.READY:
                     if s.error:
                         if s.error.startswith("Auto-refresh skipped"):
@@ -1659,6 +1802,14 @@ class MainWindow(QMainWindow):
         self._populate_ports()
         self._render_selected()
         self._update_log_status()
+        if self._profile_close_pending and self._profile_dialog is not None and not self._profile_dialog.active:
+            self._profile_dialog.tick()
+            self._profile_close_pending = False
+            result = self._profile_dialog.last_result
+            if result and result.off_results and not result.off_verified:
+                self._notify("Output profile: OUTPUT OFF NOT VERIFIED. Check physical output before closing.", True)
+            else:
+                QTimer.singleShot(0, self.close)
         if (self._closing and self._ethernet_future is None
                 and not any(self.manager.get(s.port).alive for s in snapshots)):
             self.manager.activity_log.stop()
@@ -1678,9 +1829,8 @@ class MainWindow(QMainWindow):
     def _apply_profile_capabilities(self, profile):
         """Update presentation only when the identified profile changes.
 
-        The existing session still controls a single channel. Multi-channel
-        profiles can be described, but the driver factory must reject them
-        until channel-aware I/O is implemented.
+        Multi-channel views reuse the same widgets; capabilities are further
+        restricted to the controls supported by the active session.
         """
         if profile == self._presentation_profile:
             return
@@ -1757,12 +1907,18 @@ class MainWindow(QMainWindow):
         self.model_label.setText(self.model_label.fontMetrics().elidedText(
             title, Qt.TextElideMode.ElideRight, 178) if s.alias else identity.model)
         self.model_label.setAccessibleName(title)
+        channel_id = getattr(session, "channel_id", None)
+        self.memory_title.setText("Saved configurations (shared)" if channel_id else "Saved configurations")
+        self.unloaded.setText("Both loads && control wiring disconnected" if channel_id else "Load && control wiring disconnected")
+        self.channel_label.setVisible(channel_id is not None)
+        self.channel_label.setText(getattr(session, "channel_name", ""))
         identity_line = (f"{identity.model} · {s.port} · {identity.manufacturer}" if s.alias else
                          f"{identity.manufacturer} · {s.port}")
         transport_text = ("Ethernet · TCP" if s.interface == ConnectionInterface.ETHERNET else
                           f"{settings.baudrate} baud · {settings.bytesize}{settings.parity}{settings.stopbits}")
+        poll_label = session.poll_mode.value
         self.metadata.setText(f"{identity_line} · {transport_text} · "
-                              f"{session.poll_mode.value} / {session.poll_interval*1000:g} ms")
+                              f"{poll_label} / {session.poll_interval*1000:g} ms")
         self.firmware_label.setText(f"FW {identity.firmware_version}")
         usable = self._usable(s)
         state = s.state
@@ -1800,9 +1956,11 @@ class MainWindow(QMainWindow):
             full = s.full_state_timestamp
             full_age = max(0., (datetime.now(timezone.utc)-full).total_seconds()) if full is not None else 0.
             self.applied.setToolTip(self.applied.text() + "\nLast full setpoint/range readback" + (f": {full.astimezone().isoformat(timespec='seconds')}" if full else ""))
+            background = (session.physical_session.instrument_observation if channel_id else None)
             self.sample_status.setText(
-                "Updating measurements…" if s.verification_pending else
-                f"{session.poll_mode.value} · {session.poll_interval*1000:g} ms delay · Sample #{s.samples} · "
+                ("Verifying settings and measurements…" if background and background.settings_verification_pending
+                 else "Updating measurements…") if s.verification_pending else
+                f"{poll_label} · {session.poll_interval*1000:g} ms delay · Sample #{s.samples} · "
                 f"{state.timestamp_utc.astimezone().strftime('%H:%M:%S')} · age {self._age(s):.1f} s"
                 + (f" · full read {full_age:.1f} s ago" if session.poll_mode == PollingMode.FAST else ""))
         else:
@@ -1856,7 +2014,8 @@ class MainWindow(QMainWindow):
                 self.op_progress.setValue(progress.percent)
             else:
                 self.op_progress.setRange(0, 0)
-        self.plot.bind(session, model=s.identity.model, port=s.port)
+        self.plot.bind(session, model=s.identity.model,
+                       port=f"{s.port}-CH{channel_id}" if channel_id else s.port)
         self._update_controls()
 
     @staticmethod
@@ -1866,7 +2025,8 @@ class MainWindow(QMainWindow):
     def _update_controls(self, *_):
         session = self._session()
         s = session.snapshot if session else None
-        idle = (not self._closing and s is not None and s.status == SessionStatus.READY
+        profile_owned = self._profile_owns(session)
+        idle = (not self._closing and not profile_owned and s is not None and s.status == SessionStatus.READY
                 and s.operation is None and s.port not in self._pending)
         usable = idle and self._usable(s)
         valid = usable and not s.verification_pending
@@ -1934,14 +2094,47 @@ class MainWindow(QMainWindow):
         self.memory_slot.setEnabled(bool(idle and has_memory))
         self.save.setEnabled(bool(has_memory and off and safe_condition and slot and not self._draft_dirty))
         self.unloaded.setEnabled(bool(idle and has_memory))
-        authorized = session in self._unloaded_sessions
+        authorized = getattr(session, "physical_session", session) in self._unloaded_sessions
         self.recall.setEnabled(bool(has_memory and authorized and off and not tripped and slot and not self._draft_dirty))
         self.read_memory.setEnabled(bool(has_memory and authorized and off and not tripped and not self._draft_dirty))
+        if getattr(session, "channel_id", None):
+            # Shared memory and per-channel CC are enabled; retain unloaded
+            # write policy and independent-channel guard.
+            self.hello.setEnabled(bool(self.hello.isEnabled() and off))
+            for widget in (self.voltage, self.current, self.apply):
+                widget.setEnabled(bool(off and not tripped))
+            peers = [v.snapshot for v in session.physical_session.channel_views]
+            obs = session.physical_session.instrument_observation
+            independent = (obs is not None and obs.tracking_enabled is False and obs.trigger_coupled is False)
+            if not independent:
+                for widget in (self.voltage, self.current, self.apply, self.low, self.high,
+                               self.ovp, self.ovp_enabled, self.protection_set, self.save,
+                               self.recall, self.read_memory, self.reset_trip_button):
+                    widget.setEnabled(False)
+            if off and (not independent or not all(
+                    peer.state is not None and peer.protection and not peer.protection.trip_reason
+                    and peer.protection.hardware and peer.protection.hardware.ovp_enabled
+                    and not peer.state.faults and peer.state.regulation_mode == RegulationMode.OFF
+                    for peer in peers)):
+                self.power_button.setEnabled(False)
+
+        if profile_owned:
+            # All manual control actions are locked, but STOP remains
+            # reachable right from the selected device's existing power button.
+            self._displayed_output_action = False
+            self.power_button.update_appearance("STOP PROFILE", "busy")
+            self.power_button.setText("STOP PROFILE")
+            self.power_button.setAccessibleName("Stop output profile")
+            self.power_button.setEnabled(bool(self._profile_dialog and self._profile_dialog.active
+                                             and not self._closing))
+            self.disconnect_button.setEnabled(False)
 
     def _require(self, *, off=False, clean=False, usable=True):
         session = self._session()
         if self._closing or session is None:
             raise ValueError("No active device selected.")
+        if self._profile_owns(session):
+            raise ValueError("Output profile owns this instrument. Stop the profile first.")
         s = session.snapshot
         if s.status != SessionStatus.READY or s.operation is not None or s.port in self._pending:
             raise ValueError("Selected device is not idle and READY.")
@@ -2016,18 +2209,45 @@ class MainWindow(QMainWindow):
             self.change_output(action)
 
     def change_output(self, enabled):
+        if self._profile_owns(self._session()):
+            if not enabled and self._profile_dialog is not None:
+                self._profile_dialog.request_stop()
+            else:
+                self._notify("Output profile owns this instrument. Stop the profile first.", True)
+            return
         try:
             session, s = self._require(off=enabled, clean=enabled, usable=enabled)
             if enabled:
                 state = s.state
                 if state.faults or state.regulation_mode == RegulationMode.UNKNOWN:
                     raise ValueError("Enabling blocked by faults or unknown regulation condition.")
+                expected_instrument = None
+                if getattr(session, "channel_id", None) and not self.demo:
+                    expected_instrument = session.physical_session.instrument_observation
+                    if expected_instrument is None or expected_instrument.common_output_enabled is not False:
+                        raise ValueError("No verified shared OFF state.")
+                    lines = ["Both channels will energize together.",
+                             "Check BOTH loads and their voltage/current limits.",
+                             "CC protection is sampled; it is not a hardware safety guarantee.", ""]
+                    for ch in expected_instrument.channels:
+                        st, hw = ch.state, ch.protection
+                        policy = session.physical_session.channel_view(ch.channel_id).snapshot.protection
+                        ovp = f"OVP {fmt(hw.ovp_voltage)} V" if hw.ovp_enabled else "OVP OFF"
+                        cc = f"CC {policy.cc_timeout_ms} ms" if policy.cc_enabled else "CC OFF"
+                        lines.append(f"CH{ch.channel_id}: {fmt(st.voltage_setpoint)} V / "
+                                     f"{fmt(st.current_limit)} A · {st.output_range.value} · {ovp} · {cc}")
+                    if not self._confirm("Enable both outputs?", "\n".join(lines)):
+                        return
+                    again, latest = self._require(off=True, clean=True)
+                    if again is not session:
+                        raise ValueError("Selected instrument changed; enable cancelled.")
                 # A deliberate enable ends the current unloaded-bench authorization.
                 self.unloaded.setChecked(False)
                 # The dedicated button click is the explicit enable request.
                 self._submit(session, "Output ON", lambda: session.set_output(
                     True, confirm_output_on=True, expected_voltage=state.voltage_setpoint,
-                    expected_current=state.current_limit, expected_range=state.output_range, auto_record=True))
+                    expected_current=state.current_limit, expected_range=state.output_range, auto_record=True,
+                    **({"expected_instrument": expected_instrument} if expected_instrument is not None else {})))
             else:
                 self._submit(session, "Output OFF", lambda: session.set_output(False))
         except Exception as exc:
@@ -2040,18 +2260,27 @@ class MainWindow(QMainWindow):
             slot = self.memory_slot.currentData()
             if slot is None:
                 raise ValueError("Select a memory slot.")
+            expected = None
+            if getattr(session, "channel_id", None):
+                expected = session.physical_session.instrument_observation
+                details = "\n".join(f"CH{c.channel_id}: {fmt(c.state.voltage_setpoint)} V / "
+                    f"{fmt(c.state.current_limit)} A · {c.state.output_range.value} · "
+                    f"OVP {'ON' if c.protection.ovp_enabled else 'OFF'} {fmt(c.protection.ovp_voltage)} V"
+                    for c in expected.channels)
+            else:
+                details = f"Voltage: {fmt(s.state.voltage_setpoint)} V · Current limit: {fmt(s.state.current_limit)} A"
             if not self._confirm("Overwrite memory slot",
                 f"{s.identity.model} ({s.port}) · Slot {slot}\n\n"
                 f"Save the current instrument configuration and overwrite this slot?\n"
-                f"Voltage: {fmt(s.state.voltage_setpoint)} V · Current limit: {fmt(s.state.current_limit)} A\n"
-                "An unnamed slot may already contain valuable settings."):
+                f"{details}\nAn unnamed slot may already contain valuable settings."):
                 return
             again, latest = self._require(off=True, clean=True)
             if again is not session or self.memory_slot.currentData() != slot or (
                 latest.state.output_range, latest.state.voltage_setpoint, latest.state.current_limit
             ) != (s.state.output_range, s.state.voltage_setpoint, s.state.current_limit):
                 raise ValueError("Target or displayed settings changed; save cancelled.")
-            self._submit(session, "Save", lambda: session.save_slot(slot, confirm_overwrite=True))
+            self._submit(session, "Save", lambda: session.save_slot(slot, confirm_overwrite=True,
+                **({"expected_instrument": expected} if expected is not None else {})))
         except Exception as exc:
             self._notify(str(exc), True)
 
@@ -2062,8 +2291,16 @@ class MainWindow(QMainWindow):
             slot = self.memory_slot.currentData()
             if slot is None:
                 raise ValueError("Select a memory slot.")
-            if session not in self._unloaded_sessions:
+            if getattr(session, "physical_session", session) not in self._unloaded_sessions:
                 raise ValueError("Confirm unloaded bench using the checkbox in Saved configurations.")
+            if getattr(session, "channel_id", None):
+                if not self._confirm("Recall both channels", "The slot restores BOTH channels. Stored OUTPUT ON may briefly energize both. "
+                                     "Disconnect both loads and external wiring/sources. Continue?"):
+                    return
+                again, _ = self._require(off=True, clean=True)
+                if (again is not session or self.memory_slot.currentData() != slot
+                        or session.physical_session not in self._unloaded_sessions):
+                    raise ValueError("Recall target or authorization changed.")
             self._submit(session, "Recall", lambda: session.recall_slots(
                 (slot,), confirm_unloaded=True, display=self.animate), reset_fields=True)
         except Exception as exc:
@@ -2073,7 +2310,7 @@ class MainWindow(QMainWindow):
         try:
             session, s = self._require(off=True, clean=True)
             self._require_feature(s, "has_memory")
-            if session not in self._unloaded_sessions:
+            if getattr(session, "physical_session", session) not in self._unloaded_sessions:
                 raise ValueError("Confirm unloaded bench using the checkbox in Saved configurations.")
             self._submit(session, "Refresh configurations", lambda: session.refresh_configurations(
                 confirm_unloaded=True, display=self.animate), reset_fields=True)
@@ -2142,11 +2379,27 @@ class MainWindow(QMainWindow):
         self.controls_layout.setDirection(QBoxLayout.Direction.LeftToRight if fits
                                           else QBoxLayout.Direction.TopToBottom)
 
+    def request_app_quit(self):
+        if self._profile_dialog is not None and self._profile_dialog.active:
+            self._profile_dialog.request_stop()
+        else:
+            self.manager.request_close()
+
+    def finish_app_quit(self):
+        # Called after app.exec() returns, not from a GUI timer or button.
+        if self._profile_dialog is not None:
+            result = self._profile_dialog.stop_and_wait()
+            if result is not None and result.off_results and not result.off_verified:
+                print("Output profile: OUTPUT OFF NOT VERIFIED. Check physical output.", file=sys.stderr)
+        self.manager.close()
+
     def _dispose_graphs(self):
         self.timer.stop()
         self.plot.dispose()
         if self._archive_dialog is not None:
             self._archive_dialog.dispose()
+        if self._profile_dialog is not None:
+            self._profile_dialog._tick_timer.stop()
 
     def closeEvent(self, event):
         if self._shutdown_complete:
@@ -2156,6 +2409,14 @@ class MainWindow(QMainWindow):
         if self._closing:
             event.ignore()
             return
+        if self._profile_dialog is not None and self._profile_dialog.active:
+            # Do not disconnect the active physical session until the profile
+            # has settled in-flight work and attempted verified shutdown.
+            self._profile_close_pending = True
+            self._profile_dialog.request_stop()
+            self._notify("Stopping output profile before closing...")
+            event.ignore()
+            return
         active = (self._ethernet_future is not None or self.manager.activity_log.alive
                   or any(self.manager.get(s.port).alive for s in self.manager.snapshots()))
         self._closing = True
@@ -2163,11 +2424,13 @@ class MainWindow(QMainWindow):
             self.theme_settings.sync()
         if self._archive_dialog is not None:
             self._archive_dialog.close()
+        if self._profile_dialog is not None:
+            self._profile_dialog.close()
         self.port_timer.stop()
         self.manager.request_close()
         for widget in (self.interface_selector, self.ports, self.ethernet_host, self.ethernet_port,
                        self.connect_button, self.ethernet_connect_button, self.refresh_button,
-                       self.disconnect_button, self.settings_button, self.auto_refresh, self.devices, self.appearance, self.log_checkbox, self.events_only_checkbox, self.archives_button):
+                       self.disconnect_button, self.settings_button, self.auto_refresh, self.devices, self.appearance, self.log_checkbox, self.events_only_checkbox, self.archives_button, self.profiles_button):
             widget.setEnabled(False)
         self._update_controls()
         self._notify("Closing sessions. Waiting for active operations and connection cleanup...")

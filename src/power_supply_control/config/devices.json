@@ -16,6 +16,14 @@
             "ovp": true,
             "cc_timeout": true
         },
+        "E364xA_DUAL": {
+            "memory_names": true,
+            "ocp": false,
+            "display_text": true,
+            "beep": true,
+            "ovp": true,
+            "cc_timeout": true
+        },
         "E363xA": {
             "memory_names": false,
             "ocp": true,
@@ -34,6 +42,27 @@
         }
     },
     "devices": {
+        "E3648A": {
+            "family": "E364xA_DUAL",
+            "storage_depth": 5,
+            "output_scope": "INSTRUMENT",
+            "channels": [
+                {
+                    "id": "1",
+                    "ranges": {
+                        "LOW": {"voltage_max": 8, "current_max": 5},
+                        "HIGH": {"voltage_max": 20, "current_max": 2.5}
+                    }
+                },
+                {
+                    "id": "2",
+                    "ranges": {
+                        "LOW": {"voltage_max": 8, "current_max": 5},
+                        "HIGH": {"voltage_max": 20, "current_max": 2.5}
+                    }
+                }
+            ]
+        },
         "E3640A": {
             "family": "E364xA",
             "storage_depth": 5,

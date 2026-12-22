@@ -103,12 +103,16 @@ class KeysightN5700Driver(KeysightScpiDriver):
     def set_range(self, output_range, **kwargs):
         raise ControlRejected("N5700 has a fixed output range.")
 
-    def _check_voltage_window(self, voltage, hw):
+    def validate_profile_voltage_window(self, minimum, maximum, hw):
+        """Read-only validation of all requested levels using one UVL query."""
         low = self._read_number("VOLT:LIM:LOW?")
         if low < 0 or low > self._limits(OutputRange.FIXED)[0]:
             raise InstrumentResponseError("Invalid N5700 low voltage limit.")
-        if voltage < low/.95 or voltage*1.05 > hw.ovp_voltage + 1e-9:
+        if minimum < low/.95 or maximum*1.05 > hw.ovp_voltage + 1e-9:
             raise ControlRejected("N5700 voltage must satisfy UVL / 0.95 and OVP / 1.05.")
+
+    def _check_voltage_window(self, voltage, hw):
+        self.validate_profile_voltage_window(voltage, voltage, hw)
 
     def set_setpoints(self, *, voltage=None, current=None, allow_live=False,
                       expected_output=None, expected_range=None, verified_before=None, compact=False):

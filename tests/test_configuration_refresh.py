@@ -68,7 +68,10 @@ class RefreshTests(unittest.TestCase):
                 self.assertEqual(records[1].output_range, OutputRange.HIGH)
                 self.assertEqual(records[1].current, 0.2)
                 self.assertEqual(instrument.voltage, 0)
+                self.assertEqual(instrument.current, .1)
+                self.assertEqual(instrument.slots[count][1], count/10)
                 self.assertEqual(session.snapshot.state.voltage_setpoint, 0)
+                self.assertEqual(session.snapshot.state.current_limit, .1)
                 self.assertFalse(instrument.output)
                 for i in range(1, count+1):
                     pos = instrument.commands.index(f"*RCL {i}")
@@ -82,8 +85,10 @@ class RefreshTests(unittest.TestCase):
             session, instrument = self.connect(port, auto=True)
             self.assertEqual(len(session.snapshot.configurations), count)
             self.assertEqual(instrument.voltage, 0)
+            self.assertEqual(instrument.current, .1)
             self.assertFalse(instrument.output)
             self.assertEqual(session.snapshot.state.voltage_setpoint, 0)
+            self.assertEqual(session.snapshot.state.current_limit, .1)
             self.assertEqual([c for c in instrument.commands if c.startswith("*RCL ")],
                              [f"*RCL {i}" for i in range(1, count+1)])
 

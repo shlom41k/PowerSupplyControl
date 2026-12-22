@@ -5,6 +5,74 @@ All notable changes to **PowerSupplyControl** are documented in this file.
 Public releases use Semantic Versioning (MAJOR.MINOR.PATCH). The stage numbers
 below identify internal development milestones, not public release versions.
 
+## [1.3.0] - 2026-12-22
+
+### Added
+
+- Output Profiles: Power Cycling (finite cycles or continuous operation) and
+  Custom Profile (up to 100 timed ON/OFF steps), with per-channel V/I for E3648A.
+- Background sequence engine using existing device sessions, exclusive
+  physical-device reservation, verified control commands, sampled protection
+  monitoring and priority OFF on completion, STOP or execution failure.
+- Live progress, nominal voltage preview with executing-step highlight,
+  optional graph recording, and profile events in the activity journal.
+- Save/Load of validated, versioned JSON profile files, portable across devices
+  with compatible channel layouts and active limits; three sample profiles.
+
+### Changed
+
+- Compact Custom Profile layout and table rows; corrected ON/OFF popup and
+  distinct selected-row/active-cell colors in both themes.
+- Local build script accepts Python 3.14 and 3.15; CI remains on Python 3.14.
+- Central release version updated to 1.3.0. Runtime dependency pins, device
+  registry, icon and established Windows CI workflow retained.
+
+### Limitations
+
+- Profiles run on one physical instrument at a time. E3648A has a common
+  OUTPUT and requires OFF between changes to V/I. Timing is host-scheduled,
+  with communication and verification overhead, not hard real-time.
+- No automatic protection reset or threshold adjustment during profiles;
+  unsuccessful OFF verification is explicitly reported. Multi-device
+  Power Sequencing remains future work.
+
+## [1.2.0] - 2026-12-21
+
+### Added
+
+- E3648A dual-output support over one RS-232 session, bench-tested on real
+  hardware by the owner through development stage 5.2. Other dual-output
+  models remain unsupported until validated.
+- Nested channel cards and persistent channel aliases; independent V/I,
+  LOW/HIGH, OVP, CC timeout, live measurements, recordings and graph exports.
+- Shared OUTPUT, shared five-slot memory, per-channel configuration observations
+  and synchronized TRIPPED / Reset trip behavior. Trips identify the originating
+  channel and request common OUTPUT OFF, with events in active graphs and logs.
+- COM39 E3648A simulator, production dispatch regression tests and extended
+  packaged GUI smoke test covering single-channel, dual-channel and Ethernet.
+
+### Changed
+
+- Optimized E3648A SCPI exchanges: separate control/protection Get, early fault
+  detection, priority OFF, deferred measurement readback and FAST polling.
+- Unified manual Refresh and Auto-refresh on connect: read each shared slot
+  once, finish at 0 V / 0.1 A on every channel and verify output OFF.
+  The unloaded-bench checkbox is required; redundant Refresh modal removed.
+  Saved slot contents are not overwritten.
+- Startup auto-refresh skips an already enabled output, latched protection
+  (and tracking/coupling on E3648A). Retains shared trip latch on reconnect.
+- Central version set to 1.2.0; remove E3648A BENCH header marker. Include
+  the icon selected and previously approved by the owner. Retain the tested
+  Python 3.14 runtime, dependency pins and Windows GitLab CI workflow.
+
+### Limitations
+
+- E3648A OUTPUT ON/OFF applies to both channels; setpoint, range and OVP
+  changes require both outputs OFF. Tracking and trigger coupling must be
+  disabled. Software protection remains sampled, not a safety guarantee.
+- No change to the supported single-channel / N5700 model lists or Ethernet
+  protocol; Power Sequencing and programmable profiles are future work.
+
 ## [1.1.0] - 2026-12-21
 
 ### Added

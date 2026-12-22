@@ -1,6 +1,7 @@
 """Instrument profiles: capabilities and channel limits, without transport or Qt."""
 import json
 from dataclasses import dataclass
+from enum import StrEnum
 from math import isfinite
 from pathlib import Path
 
@@ -53,12 +54,20 @@ class DeviceCapabilities:
         return self.ovp or self.ocp
 
 
+class OutputControlScope(StrEnum):
+    """Whether a physical output command controls the instrument or a channel."""
+    INSTRUMENT = "INSTRUMENT"
+    CHANNEL = "CHANNEL"
+    UNKNOWN = "UNKNOWN"
+
+
 @dataclass(frozen=True, slots=True)
 class DeviceProfile:
     model: str
     family: str
     channels: tuple[OutputChannelProfile, ...]
     capabilities: DeviceCapabilities
+    output_scope: OutputControlScope = OutputControlScope.UNKNOWN
 
     @property
     def channel_count(self) -> int:
@@ -145,7 +154,9 @@ def _parse_profile(model: str, entry: dict, families: dict) -> DeviceProfile:
     channels = tuple(_parse_channel(channel) for channel in raw_channels)
     if len(set(ch.identifier for ch in channels)) != len(channels):
         raise ValueError(f"{model}: duplicate channel IDs")
-    return DeviceProfile(model, family, channels, DeviceCapabilities(slots, **features))
+    default_scope = "INSTRUMENT" if len(channels) == 1 else "UNKNOWN"
+    scope = OutputControlScope(entry.get("output_scope", default_scope))
+    return DeviceProfile(model, family, channels, DeviceCapabilities(slots, **features), scope)
 
 
 class DeviceRegistry:

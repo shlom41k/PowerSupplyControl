@@ -5,6 +5,7 @@ from pathlib import Path
 import sys
 from tempfile import TemporaryDirectory
 from time import monotonic
+import traceback
 
 from PySide6.QtCore import QSettings, QTimer
 from PySide6.QtGui import QIcon
@@ -12,6 +13,8 @@ from PySide6.QtWidgets import QApplication
 
 from power_supply_control import __version__
 from power_supply_control.gui.demo import DEMO_PORTS, DemoTransport
+from power_supply_control.gui.demo_e3648 import DEMO_DUAL_PORT
+from power_supply_control.multichannel_demo_session import DemoMultiDeviceManager
 from power_supply_control.gui.demo_n5700 import DemoN5700Transport
 from power_supply_control.transport.ethernet_transport import EthernetSettings
 from power_supply_control.gui.theme import apply_theme
@@ -34,12 +37,14 @@ def smoke_test(app):
         root = Path(folder)
         settings = QSettings(str(root / "settings.ini"), QSettings.Format.IniFormat)
         apply_theme(app, "dark")
-        manager = DeviceManager(transport_factory=DemoTransport, poll_interval=.1)
+        manager = DemoMultiDeviceManager(transport_factory=DemoTransport, poll_interval=.1)
         try:
-            window = MainWindow(manager, lambda: DEMO_PORTS, demo=True,
+            window = MainWindow(manager, lambda: [*DEMO_PORTS, (DEMO_DUAL_PORT, "Simulated E3648A")], demo=True,
                                 theme_settings=settings, log_directory=root / "logs")
             window.show()
             session = manager.connect(SerialSettings("COM35"), allow_remote=True, display=False, protect=True)
+            dual = manager.connect(SerialSettings(DEMO_DUAL_PORT), allow_remote=True,
+                                   protect=True, display=False, refresh_on_connect=True)
             lan = manager.connect(EthernetSettings("192.0.2.1"), allow_remote=True,
                                   protect=True, display=False,
                                   ethernet_transport_factory=DemoN5700Transport)
@@ -51,12 +56,52 @@ def smoke_test(app):
                 nonlocal result
                 snapshot = session.snapshot
                 network = lan.snapshot
+                channels = dual.channel_views
+                dual_ready = (dual.snapshot.status == SessionStatus.READY
+                              and len(channels) == 2
+                              and all(view.snapshot.status == SessionStatus.READY
+                                      and view.snapshot.samples >= 2
+                                      and view.snapshot.state is not None
+                                      and not view.snapshot.state.output_enabled
+                                      and view.snapshot.state.voltage_setpoint == 0
+                                      and view.snapshot.state.current_limit == .1
+                                      and len(view.snapshot.configurations) == 5
+                                      and not view.snapshot.verification_pending
+                                      for view in channels))
+                rows = set(window._device_rows)
                 if (snapshot.status == SessionStatus.READY and snapshot.samples >= 2
                         and network.status == SessionStatus.READY and network.samples >= 2
-                        and len(window._device_ports) == 2
+                        and dual_ready
+                        and len(window._device_ports) == 3
+                        and {(DEMO_DUAL_PORT, None, True),
+                             (DEMO_DUAL_PORT, "1", False),
+                             (DEMO_DUAL_PORT, "2", False)} <= rows
                         and manager.activity_log.status.phase == "running"):
-                    result = 0
+                    # Verify that PyInstaller included the profile editor and
+                    # JSON persistence code. This round trip never starts a
+                    # profile and uses only the isolated demo workspace.
+                    try:
+                        window.open_profiles()
+                        dialog = window._profile_dialog
+                        dialog.show_for(session)
+                        dialog.mode.setCurrentIndex(1)
+                        dialog.cycles.setValue(2)
+                        path = root / "smoke-profile.json"
+                        saved = dialog.save_profile(path)
+                        dialog.cycles.setValue(3)
+                        loaded = dialog.load_profile(path)
+                        if (saved != loaded or dialog.cycles.value() != 2
+                                or dialog.custom.rows() != loaded.rows
+                                or dialog.confirm.isChecked()
+                                or session.snapshot.state.output_enabled):
+                            raise RuntimeError("Packaged output profile round trip failed.")
+                        dialog.close()
+                        result = 0
+                    except Exception:
+                        traceback.print_exc()
+                        result = 1
                 elif (snapshot.status == SessionStatus.ERROR or network.status == SessionStatus.ERROR
+                      or dual.snapshot.status == SessionStatus.ERROR
                       or manager.activity_log.status.phase == "error"
                       or monotonic() >= deadline):
                     result = 1
@@ -93,19 +138,20 @@ def main(argv=None):
     settings = QSettings("PowerSupplyControl", "PowerSupplyControl")
     apply_theme(app, settings.value("appearance", "dark"))
     if args.demo:
-        manager = DeviceManager(transport_factory=DemoTransport)
-        window = MainWindow(manager, lambda: DEMO_PORTS, demo=True, theme_settings=settings)
+        manager = DemoMultiDeviceManager(transport_factory=DemoTransport)
+        window = MainWindow(manager, lambda: [*DEMO_PORTS, (DEMO_DUAL_PORT, "Simulated E3648A")],
+                            demo=True, theme_settings=settings)
     else:
         manager = DeviceManager()
         window = MainWindow(manager, list_ports, theme_settings=settings)
     window.show()
     # The window normally coordinates orderly asynchronous disconnect itself.
     # Also initiate cleanup on external event-loop termination.
-    app.aboutToQuit.connect(manager.request_close)
+    app.aboutToQuit.connect(window.request_app_quit)
     try:
         return app.exec()
     finally:
-        manager.close()
+        window.finish_app_quit()
 
 
 if __name__ == "__main__":
