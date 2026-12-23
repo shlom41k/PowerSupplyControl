@@ -25,7 +25,7 @@ QFrame#toolbar, QFrame#sidebar { background: #1d2632; border: 0; }
 QFrame#toolbar { border-bottom: 1px solid #344151; }
 QWidget#taskBody { background: #1d2632; }
 QFrame#sidebar { border-right: 1px solid #344151; }
-QFrame#deviceDivider { background: #344151; border: 0; }
+QFrame#deviceDivider, QFrame#settingsDivider { background: #344151; border: 0; }
 QFrame#card { background: #19212b; border: 1px solid #344151; border-radius: 7px; }
 QLabel#appTitle { font-size: 20px; font-weight: 700; }
 QLabel#deviceTitle { font-size: 23px; font-weight: 700; }
@@ -39,6 +39,7 @@ QLabel#metricValue[kind="power"] { color: #e9bc78; }
 QLabel#metricValue[kind="mode"] { color: #d7e5f7; }
 QLabel#warning { color: #f3ba85; }
 QLabel#error { color: #f28c8c; }
+QLabel#success { color: #64d7a7; }
 QPushButton, QComboBox, QLineEdit, QSpinBox, QDoubleSpinBox, QDateTimeEdit { color: #eef2f6; background: #253141; border: 1px solid #46576b; border-radius: 5px; min-height: 20px; padding: 3px 9px; }
 QPushButton { font-weight: 600; }
 QPushButton:hover, QComboBox:hover { background: #304257; border-color: #79a9e2; }

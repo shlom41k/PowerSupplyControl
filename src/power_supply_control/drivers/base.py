@@ -5,6 +5,7 @@ from datetime import datetime
 from enum import StrEnum
 from math import isfinite
 from threading import RLock
+import re
 
 from ..progress import ProgressCallback
 from ..registry import DeviceProfile
@@ -33,6 +34,28 @@ class MemorySlotInfo:
     name_supported: bool
     name: str | None = None
     # Neither family provides a non-destructive query of a slot's stored setpoints.
+
+
+@dataclass(frozen=True, slots=True)
+class ScpiError:
+    code: int
+    message: str
+
+    @classmethod
+    def parse(cls, raw: str) -> "ScpiError":
+        # SCPI strings use doubled double quotes to escape a quote.
+        # Also accept the unquoted form used by some firmware.
+        match = re.fullmatch(r'\s*([+-]?\d+)\s*,\s*(?:"((?:[^"]|"")*)"|([^"]+))\s*', raw)
+        if match is None:
+            raise InstrumentResponseError(f"SYST:ERR?: malformed response {raw!r}")
+        message = match[2].replace('""', '"') if match[2] is not None else match[3].strip()
+        if not message.strip():
+            raise InstrumentResponseError(f"SYST:ERR?: empty message {raw!r}")
+        return cls(int(match[1]), message)
+
+    @property
+    def description(self):
+        return f"{self.code} — {self.message}"
 
 
 class OutputRange(StrEnum):

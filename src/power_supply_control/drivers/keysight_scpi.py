@@ -7,6 +7,7 @@ from ..protection import HardwareProtection
 from ..progress import ProgressCallback, ReadingProgress
 
 from .base import (
+    ScpiError,
     CommandVerificationError, ControlRejected, DeviceState, InstrumentResponseError,
     MemoryOperationError, MemorySlotInfo, OutputRange, PowerSupplyDriver,
     RecalledSettings, RegulationMode, parse_boolean, parse_number,
@@ -26,6 +27,11 @@ class KeysightScpiDriver(PowerSupplyDriver):
     def _query(self, command):
         self.query_count += 1
         return self.transport.query(command)
+
+    def read_error(self) -> ScpiError:
+        """Consume exactly one instrument-wide error queue entry."""
+        with self._operation_lock:
+            return ScpiError.parse(self._query("SYST:ERR?"))
 
     def _write(self, command):
         self.write_count += 1

@@ -18,7 +18,7 @@ from .activity_log import ActivityLog
 from .discovery import open_identified_device, open_ethernet_identified_device
 from .device_names import normalize_name
 from .drivers.base import (
-    ControlRejected, DeviceState, MemorySlotInfo,
+    ControlRejected, DeviceState, MemorySlotInfo, ScpiError,
     OutputRange, PowerSupplyDriver, RegulationMode, CommandVerificationError, RecalledSettings,
 )
 from .drivers.factory import create_driver
@@ -271,7 +271,10 @@ class DeviceSession:
                           if isinstance(self.settings, NetworkSessionSettings) else
                           {"baudrate": self.settings.baudrate,
                            "framing": f"{self.settings.bytesize}{self.settings.parity}{self.settings.stopbits}",
-                           "dsrdtr": self.settings.dsrdtr})
+                           "dsrdtr": self.settings.dsrdtr,
+                           "port_settle_ms": self.settings.port_settle_ms,
+                           "remote_settle_ms": self.settings.remote_settle_ms,
+                           "scpi_delay_ms": self.settings.scpi_delay_ms})
             self._log(event, status=s.status.value,
                       identity=asdict(s.identity) if s.identity else None,
                       polling_mode=self._poll_mode.value, polling_delay_ms=self._interval * 1000,
@@ -871,6 +874,13 @@ class DeviceSession:
             if self.snapshot.protection.trip_reason or self._stop:
                 break
             sleep(min(self._interval, max(0, deadline-monotonic())))
+
+    def read_error(self) -> Future[ScpiError]:
+        def run(d):
+            entry = d.read_error()
+            self._log("instrument_error_read", code=entry.code, message=entry.message)
+            return _Result(value=entry, refresh_now=True)
+        return self._submit("Read error", run)
 
     def say_hello(self) -> Future[bool]:
         def run(d: PowerSupplyDriver) -> _Result:

@@ -13,7 +13,7 @@ try:
     from PySide6.QtCore import Qt, QSettings, QPoint
     from tempfile import TemporaryDirectory
     from PySide6.QtTest import QTest
-    from PySide6.QtWidgets import QApplication, QDialogButtonBox, QBoxLayout, QFileDialog, QWidget, QFrame, QInputDialog
+    from PySide6.QtWidgets import QApplication, QDialogButtonBox, QBoxLayout, QFileDialog, QWidget, QFrame, QInputDialog, QLabel
 except ImportError:
     QApplication = None
 
@@ -117,6 +117,56 @@ class GuiTests(unittest.TestCase):
         edit.setFocus()
         edit.selectAll()
         QTest.keyClicks(edit, str(value))
+
+    def test_read_one_scpi_error_from_selected_device(self):
+        w = self.window
+        self.ready("COM35")
+        instrument = self.created["COM35"]
+        original_query = instrument.query
+        entries = ['-410,"Query INTERRUPTED"', '+0,"No error"']
+        def query(command):
+            if command == "SYST:ERR?":
+                instrument.commands.append(command)
+                return entries.pop(0)
+            return original_query(command)
+        before = instrument.commands.count("SYST:ERR?")
+        with patch.object(instrument, "query", side_effect=query):
+            self.click(w.read_error_button)
+            self.wait(lambda: "-410 — Query INTERRUPTED" in w.notice.text())
+            self.assertEqual(w.notice.objectName(), "error")
+            self.wait(w.read_error_button.isEnabled)
+            self.click(w.read_error_button)
+            self.wait(lambda: "0 — No error" in w.notice.text())
+            self.assertEqual(w.notice.objectName(), "success")
+        self.assertEqual(instrument.commands.count("SYST:ERR?")-before, 2)
+        self.assertEqual(self.manager.get("COM35").snapshot.status, SessionStatus.READY)
+
+    def test_serial_settings_per_port_and_persistence(self):
+        w = self.window
+        with TemporaryDirectory() as directory:
+            settings_path = str(Path(directory)/"serial.ini")
+            w.theme_settings = QSettings(settings_path, QSettings.Format.IniFormat)
+            dialog = SettingsDialog(w._serial_settings_for("COM35"), w.animate, w)
+            try:
+                dialog.port_settle.setValue(300)
+                dialog.remote_settle.setValue(200)
+                dialog.scpi_delay.setValue(25)
+                dialog.dtr.setChecked(True)
+                selected, *_ = dialog.values()
+                w._save_serial_settings("COM35", selected)
+            finally:
+                dialog.deleteLater()
+            self.assertEqual(w._serial_settings_for("COM37").scpi_delay_ms, 0)
+            w._serial_settings_by_port.clear()
+            w.theme_settings = QSettings(settings_path, QSettings.Format.IniFormat)
+            saved = w._serial_settings_for("COM35")
+            self.assertEqual((saved.port_settle_ms, saved.remote_settle_ms,
+                              saved.scpi_delay_ms, saved.dsrdtr), (300, 200, 25, True))
+            self.ready("COM35")
+            self.assertEqual(self.manager.get("COM35").settings, saved)
+            self.ready("COM37")
+            self.assertEqual(self.manager.get("COM37").settings.scpi_delay_ms, 0)
+        w.theme_settings = None
 
     def test_user_instrument_names_and_journal(self):
         w = self.window
@@ -1284,6 +1334,25 @@ class GuiTests(unittest.TestCase):
                 QTest.qWait(30)
                 self.assertGreaterEqual(dialog.width(), 450)
                 self.assertLess(dialog.width(), 500)
+                # Section headings and separators are visible in both themes;
+                # fields stay aligned and in their intended visual groups.
+                headings = [field for field in dialog.findChildren(QLabel)
+                            if field.objectName() == "section"]
+                self.assertEqual([field.text() for field in headings],
+                                 ["Connection", "SCPI communication", "State polling"])
+                self.assertEqual(len(dialog.findChildren(QFrame, "settingsDivider")), 3)
+                ordered = [headings[0], dialog.baud, dialog.parity, dialog.dtr,
+                           dialog.port_settle, dialog.remote_settle,
+                           headings[1], dialog.timeout, dialog.scpi_delay,
+                           headings[2], dialog.poll_mode, dialog.poll_delay]
+                positions = [field.mapTo(dialog, field.rect().center()).y()
+                             for field in ordered]
+                self.assertTrue(all(a < b for a, b in zip(positions, positions[1:])))
+                fields = [dialog.baud, dialog.parity, dialog.port_settle,
+                          dialog.remote_settle, dialog.timeout, dialog.scpi_delay,
+                          dialog.poll_mode, dialog.poll_delay]
+                self.assertEqual(len({field.mapTo(dialog, field.rect().topLeft()).x()
+                                      for field in fields}), 1)
                 buttons = dialog.findChild(QDialogButtonBox)
                 centers = [widget.mapTo(dialog, widget.rect().center()).y() for widget in
                            (dialog.animate, buttons.button(QDialogButtonBox.StandardButton.Ok),

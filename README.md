@@ -8,12 +8,12 @@
 
 It provides a single workspace for multiple instruments, making it convenient to set up laboratory measurements, observe the behavior of a device under test and analyze voltage, current and power over time.
 
-**Version:** 1.3.0 · **Platform:** Windows · **Python:** 3.14 (CI), 3.15 (optional local build)
+**Version:** 1.3.1 · **Platform:** Windows · **Python:** 3.14 (CI), 3.15 (optional local build)
 
 ## Main window
 
 <p align="center">
-  <img src="./data/main.png" alt="PowerSupplyControl main window">
+  <img src="./data/main.png" alt="PowerSupplyControl main window" width="100%">
 </p>
 
 ## Main features
@@ -32,6 +32,8 @@ It provides a single workspace for multiple instruments, making it convenient to
 - Save, recall and refresh instrument memory configurations, including last observed voltage, current limit and range. E3648A uses five shared slots and displays the selected channel's saved values. After a successful full Refresh or Auto-refresh on connect, voltage and current limit are set to 0 V and 0.1 A on all channels, with output OFF verified; saved slots are not overwritten.
 - Auto-refresh on connect is enabled by default. It is skipped when the output is already ON or protection is tripped (also when E3648A tracking/coupling is enabled). Uncheck it to list slot metadata only, without recalling stored states. Identify a physical instrument using **Say Hello** or **Say BEEP**, where supported; E3648A Say Hello requires OUTPUT OFF.
 - Configure FAST / SLOW polling and the delay between polls. Actual measurement intervals depend on communication latency and instrument response times.
+- Configure per-COM-port baud rate, framing, DTR/DSR flow control, response timeout and startup/SCPI delays in grouped **Connection**, **SCPI communication** and **State polling** settings. Added delays default to zero; saved link settings apply to new connections.
+- **Read error** reads one entry from the instrument's SCPI error queue and displays its code/message without clearing the remaining queue.
 - Choose between Light and Dark themes with persistent interface preferences.
 
 ### Output profiles
@@ -120,6 +122,17 @@ Launch the application:
 
 If you already have a Python 3.14 virtual environment, reuse it. Choose RS-232 or Ethernet in the connection panel, select a COM port or enter the IP address, and click **Connect**.
 
+### RS-232 adapter compatibility
+
+For E3634A with a CH348L-based USB–RS-232 adapter, the owner verified
+500 ms SCPI command delay (250 ms did not work), 800 ms port settle,
+500 ms remote settle, 10 s response timeout, 9600 8N2, with DTR/DSR
+disabled. These are setup-specific settings, not model-wide defaults.
+For other adapters, retain the normal zero added delays if communication is
+stable. Longer delays increase actual polling and software-protection latency.
+The diagnostic scripts in `examples/` can help isolate connection and Refresh
+issues; Refresh requires unloaded outputs and disconnected external wiring.
+
 ### Demo mode
 
 Try the interface using simulated E3645A (COM35), E3634A (COM37), E3648A (COM39), and N5767A (Ethernet), without connecting a physical power supply:
@@ -145,7 +158,7 @@ dist/PowerSupplyControl.exe
 
 The target computer does not need Python installed. Use a writable application directory for daily logging and local profiles, and install the appropriate USB-to-serial adapter driver if required.
 
-The project also includes a GitLab CI configuration for automated tests, Windows EXE builds and a packaged application smoke test with simulated single-output RS-232, dual-output RS-232 and Ethernet instruments. See [RELEASE_1_3_0.md](RELEASE_1_3_0.md) for the Windows build, CI and release checks.
+The project also includes a GitLab CI configuration for automated tests, Windows EXE builds and a packaged application smoke test with simulated single-output RS-232, dual-output RS-232 and Ethernet instruments. See [RELEASE_1_3_1.md](RELEASE_1_3_1.md) for the Windows build, CI and release checks.
 
 ## Version history
 

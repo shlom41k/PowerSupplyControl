@@ -5,6 +5,27 @@ All notable changes to **PowerSupplyControl** are documented in this file.
 Public releases use Semantic Versioning (MAJOR.MINOR.PATCH). The stage numbers
 below identify internal development milestones, not public release versions.
 
+## [1.3.1] - 2026-12-23
+
+### Added
+
+- Persistent, per-COM-port RS-232 settings, including port settle, remote
+  settle and SCPI command delays (all default to 0 ms).
+- Read error: read one SCPI error-queue entry through the existing session,
+  show the code/message and log the diagnostic event without clearing the
+  remaining entries.
+- Standalone RS-232 identification and E3634A Refresh trace examples.
+
+### Changed
+
+- Group serial settings into Connection, SCPI communication and State polling.
+- Document the owner-tested E3634A/CH348L configuration: 500 ms SCPI
+  delay; 250 ms failed in this setup. No adapter-specific delays are applied
+  automatically. Explicit OUTP OFF bypasses the configured SCPI delay;
+  the subsequent verification remains paced.
+- Retain the 1.3.0 instrument registry, output profiles, dependency pins,
+  icon and Windows GitLab CI workflow.
+
 ## [1.3.0] - 2026-12-22
 
 ### Added

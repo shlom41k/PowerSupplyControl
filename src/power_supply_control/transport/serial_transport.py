@@ -2,7 +2,7 @@ from dataclasses import dataclass
 import re
 from math import isfinite
 from threading import RLock
-from time import monotonic
+from time import monotonic, sleep
 
 from .base import Transport, TransportError, TransportTimeout
 
@@ -17,8 +17,16 @@ class SerialSettings:
     timeout: float = 3.0
     write_timeout: float = 3.0
     dsrdtr: bool = False
+    port_settle_ms: int = 0
+    remote_settle_ms: int = 0
+    scpi_delay_ms: int = 0
 
     def __post_init__(self):
+        for field, maximum in (("port_settle_ms", 5000), ("remote_settle_ms", 5000),
+                               ("scpi_delay_ms", 1000)):
+            value = getattr(self, field)
+            if type(value) is not int or not 0 <= value <= maximum:
+                raise ValueError(f"{field} must be an integer from 0 to {maximum} ms.")
         if not self.port.strip():
             raise ValueError("Port must not be empty.")
         if self.baudrate not in (300, 600, 1200, 2400, 4800, 9600):
@@ -42,6 +50,8 @@ class SerialTransport(Transport):
         self._factory = serial_factory
         self._serial = None
         self._lock = RLock()
+        self._last_completed = None
+        self._remote_ready = None
 
     @property
     def is_connected(self) -> bool:
@@ -69,7 +79,11 @@ class SerialTransport(Transport):
                 )
                 self._serial.port = s.port
                 self._serial.open()
+                if s.port_settle_ms:
+                    sleep(s.port_settle_ms / 1000)
                 self._serial.reset_input_buffer()
+                self._last_completed = None
+                self._remote_ready = None
             except Exception as exc:
                 self._invalidate()
                 raise TransportError(f"Cannot open {s.port}: {exc}") from exc
@@ -110,12 +124,31 @@ class SerialTransport(Transport):
             self._invalidate()
             raise TransportError(f"Write failed: {exc}") from exc
 
+    def _pace(self, command: str) -> None:
+        # A complete transaction is the unit of pacing. Do not add a wait
+        # before an OFF write (including OFF immediately after *RCL).
+        # This cannot interrupt a transaction already in progress.
+        if command.strip().upper() in ("OUTP OFF", "OUTP 0", "OUTPUT OFF", "OUTPUT 0"):
+            return
+        now = monotonic()
+        due = now
+        if self._last_completed is not None and self.settings.scpi_delay_ms:
+            due = max(due, self._last_completed + self.settings.scpi_delay_ms / 1000)
+        if self._remote_ready is not None:
+            due = max(due, self._remote_ready)
+        if due > now:
+            sleep(due - now)
+
     def write(self, command: str) -> None:
         payload = self._encode(command)
         if "?" in command:
             raise ValueError("Use query() for commands expecting a response.")
         with self._lock:
+            self._pace(command)
             self._write(payload)
+            self._last_completed = monotonic()
+            if command.strip().upper() == "SYST:REM" and self.settings.remote_settle_ms:
+                self._remote_ready = self._last_completed + self.settings.remote_settle_ms / 1000
 
     def query(self, command: str) -> str:
         payload = self._encode(command)
@@ -127,6 +160,7 @@ class SerialTransport(Transport):
             raise ValueError("Expected a simple SCPI query with at most one numeric, MIN or MAX argument.")
         with self._lock:
             ser = self._require_serial()
+            self._pace(command)
             self._write(payload)
             deadline = monotonic() + self.settings.timeout
             received = bytearray()
@@ -143,6 +177,7 @@ class SerialTransport(Transport):
                         result = received.decode("ascii").rstrip("\r\n")
                         if not result.strip():
                             raise TransportError("Empty response.")
+                        self._last_completed = monotonic()
                         return result
                 raise TransportError("Response exceeds maximum length.")
             except TransportError:

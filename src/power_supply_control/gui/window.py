@@ -5,6 +5,7 @@ from threading import Thread
 from datetime import datetime, timezone
 from math import isfinite
 from pathlib import Path
+import json
 import sys
 
 from PySide6.QtCore import QSize, Qt, QTimer, QSettings
@@ -86,7 +87,7 @@ class SettingsDialog(QDialog):
     def __init__(self, settings: SerialSettings, animate: bool, parent, *,
                  poll_mode=PollingMode.SLOW, poll_interval=1.0):
         super().__init__(parent)
-        self.setWindowTitle("Connection settings")
+        self.setWindowTitle("Connection settings" + (f" — {settings.port}" if settings.port != "PLACEHOLDER" else ""))
         form = QFormLayout(self)
         form.addRow(label("Settings apply to new connections only.", "muted", True))
         self.baud = QComboBox()
@@ -111,16 +112,51 @@ class SettingsDialog(QDialog):
         self.poll_delay.setToolTip("Wait after each completed acquisition or command. Actual sample period also includes serial I/O.")
         self.poll_mode.setToolTip("Slow: full state every cycle. Fast: U/I/output/condition every cycle, full state periodically. "
                                   "Commands always use full verification.")
+        def delay_spin(value, maximum, tooltip):
+            field = QSpinBox()
+            field.setRange(0, maximum)
+            field.setSuffix(" ms")
+            field.setValue(value)
+            field.setToolTip(tooltip)
+            return field
+        self.port_settle = delay_spin(settings.port_settle_ms, 5000,
+            "Wait after opening the COM port before starting SCPI communication.")
+        self.remote_settle = delay_spin(settings.remote_settle_ms, 5000,
+            "Minimum wait after SYST:REM before the next ordinary SCPI transaction.")
+        self.scpi_delay = delay_spin(settings.scpi_delay_ms, 1000,
+            "Minimum idle gap after each completed SCPI transaction. "
+            "Adds to the acquisition period and can slow software protection. "
+            "An OUTPUT OFF write bypasses this gap, but cannot interrupt in-flight I/O.")
         self.dtr = QCheckBox("DTR/DSR flow control")
         self.dtr.setChecked(settings.dsrdtr)
         self.animate = QCheckBox("Show READING / LOADING on instrument display")
         self.animate.setChecked(animate)
+        def group(title):
+            # Keep a common label/field column across all three sections.
+            header = QHBoxLayout()
+            header.setContentsMargins(0, 4, 0, 0)
+            header.setSpacing(8)
+            header.addWidget(label(title, "section"))
+            divider = QFrame()
+            divider.setObjectName("settingsDivider")
+            divider.setFixedHeight(1)
+            header.addWidget(divider, 1, Qt.AlignmentFlag.AlignVCenter)
+            form.addRow(header)
+
+        group("Connection")
         form.addRow("Baud rate", self.baud)
         form.addRow("Framing", self.parity)
+        form.addRow(self.dtr)
+        form.addRow("Port settle delay", self.port_settle)
+        form.addRow("Remote settle delay", self.remote_settle)
+
+        group("SCPI communication")
         form.addRow("Response timeout", self.timeout)
+        form.addRow("SCPI command delay", self.scpi_delay)
+
+        group("State polling")
         form.addRow("Polling mode", self.poll_mode)
         form.addRow("Polling delay", self.poll_delay)
-        form.addRow(self.dtr)
         actions = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
         actions.accepted.connect(self.accept)
         actions.rejected.connect(self.reject)
@@ -153,7 +189,10 @@ class SettingsDialog(QDialog):
         return (SerialSettings("PLACEHOLDER", baudrate=int(self.baud.currentText()),
                               bytesize=8 if parity == "N" else 7, parity=parity,
                               timeout=self.timeout.value(), write_timeout=self.timeout.value(),
-                              dsrdtr=self.dtr.isChecked()), self.animate.isChecked(),
+                              dsrdtr=self.dtr.isChecked(),
+                              port_settle_ms=self.port_settle.value(),
+                              remote_settle_ms=self.remote_settle.value(),
+                              scpi_delay_ms=self.scpi_delay.value()), self.animate.isChecked(),
                               PollingMode(self.poll_mode.currentData()), self.poll_delay.currentData()/1000)
 
 
@@ -249,6 +288,8 @@ class MainWindow(QMainWindow):
         self._log_events_only = (theme_settings.value("events_only", True, type=bool)
                                  if theme_settings is not None else True)
         self.settings = SerialSettings("PLACEHOLDER")
+        self._serial_settings_by_port = {}
+        self._serial_settings_prefix = "demo_serial_settings" if demo else "serial_settings"
         self.animate = True
         self.poll_mode = self.manager.poll_mode
         self.poll_interval = self.manager.poll_interval
@@ -538,8 +579,11 @@ class MainWindow(QMainWindow):
         header.addLayout(information, 1)
         self.hello = button("Say Hello", self.say_hello)
         self.beep = button("Say BEEP", self.say_beep)
+        self.read_error_button = button("Read error", self.read_error)
+        self.read_error_button.setToolTip("Read and remove one entry from the instrument SCPI error queue (SYST:ERR?).")
         header.addWidget(self.hello, 0, Qt.AlignmentFlag.AlignVCenter)
         header.addWidget(self.beep, 0, Qt.AlignmentFlag.AlignVCenter)
+        header.addWidget(self.read_error_button, 0, Qt.AlignmentFlag.AlignVCenter)
         self.output_badge = OutputIndicator()
         header.addWidget(self.output_badge, 0, Qt.AlignmentFlag.AlignVCenter)
         body.addLayout(header)
@@ -1066,11 +1110,11 @@ class MainWindow(QMainWindow):
         self.memory_slot.view().viewport().update()
         self._update_controls()
 
-    def _notify(self, text, error=False):
+    def _notify(self, text, error=False, *, success=False):
         if error:
             self.manager.activity_log.emit("ui_error", selected_port=self._selected, message=text)
         self.notice.setText(text)
-        self.notice.setObjectName("error" if error else "muted")
+        self.notice.setObjectName("error" if error else "success" if success else "muted")
         self.notice.style().unpolish(self.notice)
         self.notice.style().polish(self.notice)
 
@@ -1318,7 +1362,7 @@ class MainWindow(QMainWindow):
             # Do not reset it after connecting one instrument.
             authorized = self.auto_refresh.isChecked()
             self._dismissed_errors.pop(port, None)
-            session = self.manager.connect(replace(self.settings, port=port), allow_remote=True,
+            session = self.manager.connect(self._serial_settings_for(port), allow_remote=True,
                                            display=self.animate, refresh_on_connect=authorized,
                                            poll_mode=self.poll_mode, poll_interval=self.poll_interval, protect=True,
                                            name_lookup=self.device_names.get)
@@ -1348,12 +1392,47 @@ class MainWindow(QMainWindow):
             return
         self.disconnect_port(session.snapshot.port)
 
+    def _serial_settings_for(self, port):
+        port = canonical_port(port)
+        if port in self._serial_settings_by_port:
+            return self._serial_settings_by_port[port]
+        if self.theme_settings is not None:
+            raw = self.theme_settings.value(f"{self._serial_settings_prefix}/{port}", "", type=str)
+            if raw:
+                try:
+                    values = json.loads(raw)
+                    saved = SerialSettings(port, **values)
+                except (ValueError, TypeError):
+                    # Invalid settings must never prevent a new connection.
+                    self._notify(f"{port}: invalid saved serial settings; using defaults.", True)
+                else:
+                    self._serial_settings_by_port[port] = saved
+                    return saved
+        return replace(self.settings, port=port)
+
+    def _save_serial_settings(self, port, settings):
+        port = canonical_port(port)
+        saved = replace(settings, port=port)
+        self._serial_settings_by_port[port] = saved
+        if self.theme_settings is not None:
+            values = asdict(saved)
+            values.pop("port")
+            self.theme_settings.setValue(f"{self._serial_settings_prefix}/{port}", json.dumps(values))
+            self.theme_settings.sync()
+
     def open_settings(self):
-        dialog = SettingsDialog(self.settings, self.animate, self,
+        port = self.ports.currentData()
+        settings = self._serial_settings_for(port) if port else self.settings
+        dialog = SettingsDialog(settings, self.animate, self,
                                 poll_mode=self.poll_mode, poll_interval=self.poll_interval)
         if dialog.exec() == QDialog.DialogCode.Accepted:
-            self.settings, self.animate, self.poll_mode, self.poll_interval = dialog.values()
-            self._notify("Connection settings updated for new connections only.")
+            selected, self.animate, self.poll_mode, self.poll_interval = dialog.values()
+            if port:
+                self._save_serial_settings(port, selected)
+                self._notify(f"{port}: connection settings updated for new connections only.")
+            else:
+                self.settings = selected
+                self._notify("Default connection settings updated for new connections only.")
 
     def _session(self):
         return self._selected_session
@@ -1736,6 +1815,10 @@ class MainWindow(QMainWindow):
             except Exception as exc:
                 self._notify(f"{port} · {pending.action}: {exc}", True)
             else:
+                if pending.action == "Read error":
+                    self._notify(f"{port} · SCPI error queue: {result.description}",
+                                 error=result.code != 0, success=result.code == 0)
+                    continue
                 if pending.action == "Set CC protection":
                     snapshot = pending.session.snapshot
                     if snapshot.profile.family == "N5700":
@@ -2068,6 +2151,8 @@ class MainWindow(QMainWindow):
             b.setEnabled(bool(supported and off and not tripped and not self._draft_dirty and s.state.output_range != r))
         self.hello.setEnabled(bool(idle and not tripped and cap and cap.display_text))
         self.beep.setEnabled(bool(idle and not tripped and cap and cap.beep))
+        # Diagnostics remain available after TRIPPED; no reset or state change.
+        self.read_error_button.setEnabled(bool(idle and session and hasattr(session, "read_error")))
         set_property(self.power_button, "confirmedPending", bool(usable and s.verification_pending))
         if s is not None and s.operation:
             self._displayed_output_action = None
@@ -2314,6 +2399,13 @@ class MainWindow(QMainWindow):
                 raise ValueError("Confirm unloaded bench using the checkbox in Saved configurations.")
             self._submit(session, "Refresh configurations", lambda: session.refresh_configurations(
                 confirm_unloaded=True, display=self.animate), reset_fields=True)
+        except Exception as exc:
+            self._notify(str(exc), True)
+
+    def read_error(self):
+        try:
+            session, _ = self._require(usable=False)
+            self._submit(session, "Read error", session.read_error)
         except Exception as exc:
             self._notify(str(exc), True)
 

@@ -11,6 +11,7 @@ from math import isclose, isfinite
 import re
 
 from .base import (
+    ScpiError,
     CommandVerificationError, ControlRejected, OutputRange, RegulationMode,
     MemoryOperationError, MemorySlotInfo, InstrumentResponseError,
 )
@@ -33,6 +34,11 @@ class KeysightE3648Driver(E3648ReadOnlyReader):
         if self.poll_checkpoint is not None:
             self.poll_checkpoint()
         return super()._query(command)
+
+    def read_error(self) -> ScpiError:
+        """Consume exactly one instrument-wide error queue entry."""
+        with self._operation_lock:
+            return ScpiError.parse(self._query("SYST:ERR?"))
 
     def _select(self, channel):
         # Keep a channel-selection write and its verification indivisible.

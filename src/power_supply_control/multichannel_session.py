@@ -157,6 +157,15 @@ class ChannelView:
             lambda d, before: self.physical_session._dual.scan_slots(
                 d, before, tuple(range(1, d.profile.memory_locations+1)), refresh=True))
 
+    def read_error(self):
+        def read(d, before):
+            entry = d.read_error()
+            # One queue for the physical supply, not one per channel.
+            self.physical_session._dual.log("instrument_error_read", code=entry.code,
+                                            message=entry.message)
+            return entry
+        return self._submit("Read error", read, "error")
+
     def say_hello(self):
         def hello(d, before):
             if before.common_output_enabled:
@@ -233,7 +242,11 @@ class DualChannelController:
                  status=self.snapshot().status.value, channels=list(self.snapshots),
                  polling_mode=self.owner.poll_mode.value,
                  polling_delay_ms=self.owner.poll_interval*1000,
-                 cc_protection_available=True, memory_control_available=True)
+                 cc_protection_available=True, memory_control_available=True,
+                 dsrdtr=self.owner.settings.dsrdtr,
+                 port_settle_ms=self.owner.settings.port_settle_ms,
+                 remote_settle_ms=self.owner.settings.remote_settle_ms,
+                 scpi_delay_ms=self.owner.settings.scpi_delay_ms)
 
     def set_alias(self, alias):
         with self.condition:
@@ -298,7 +311,7 @@ class DualChannelController:
                 raise SessionUnavailable("Instrument is not READY.")
             if self._request is not None or self._running:
                 raise SessionBusy("Another command is running on this instrument.")
-            if self._trip and name not in ("Output OFF", "Get setpoints", "Get hardware protection", "Reset trip"):
+            if self._trip and name not in ("Output OFF", "Get setpoints", "Get hardware protection", "Reset trip", "Read error"):
                 raise ControlRejected("Shared protection tripped; reset trip first.")
             f = Future()
             self._request = (channel, name, operation, result, f, expected or self._observed, monotonic())
@@ -558,10 +571,10 @@ class DualChannelController:
                     started = monotonic()
                     q0, w0 = driver.query_count, driver.write_count
                     try:
-                        if self._trip and name not in ("Output OFF", "Get setpoints", "Get hardware protection", "Reset trip"):
+                        if self._trip and name not in ("Output OFF", "Get setpoints", "Get hardware protection", "Reset trip", "Read error"):
                             raise ControlRejected("Shared protection tripped; reset trip first.")
                         raw = operation(driver, before)
-                        if name in ("Set CC protection", "Say BEEP"):
+                        if name in ("Set CC protection", "Say BEEP", "Read error"):
                             # No synthetic sample or redundant readback for a local policy or beep.
                             after = self._observed
                             self.status(operation=None, progress=None)
@@ -576,8 +589,11 @@ class DualChannelController:
                             after = self._observe(driver, raw)
                         if name == "Output ON" and (self._trip or not after.common_output_enabled):
                             raise ControlRejected("Shared output did not remain ON.")
-                        value = after.channel(channel)
-                        value = value.protection if result == "protection" else value.state
+                        if result == "error":
+                            value = raw
+                        else:
+                            value = after.channel(channel)
+                            value = value.protection if result == "protection" else value.state
                     except ControlRejected as exc:
                         # ControlRejected normally precedes a write. A rejection
                         # with cleanup failure notes must invalidate the session.
@@ -664,7 +680,7 @@ class DualChannelController:
                         next_full = monotonic() + FULL_POLL_SECONDS
                     if self.owner._stop:
                         return
-                due = monotonic() + (0 if req and req[1] in ("Set CC protection", "Say BEEP") else self.owner.poll_interval)
+                due = monotonic() + (0 if req and req[1] in ("Set CC protection", "Say BEEP", "Read error") else self.owner.poll_interval)
         except Exception as exc:
             with self.condition:
                 self.status(status=SessionStatus.DISCONNECTING, state=None, operation=None)
