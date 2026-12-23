@@ -5,6 +5,25 @@ All notable changes to **PowerSupplyControl** are documented in this file.
 Public releases use Semantic Versioning (MAJOR.MINOR.PATCH). The stage numbers
 below identify internal development milestones, not public release versions.
 
+## [1.3.2] - 2026-12-23
+
+### Added
+
+- Display the application version in the bottom-right corner of the main window,
+  using the same version as the Windows build.
+- Offline recordings: independent, synchronized A/B crosshair cursors with
+  signed B−A differences in time, voltage, current and power. Each cursor snaps
+  to an original measurement and keeps it across zoom and layout changes.
+- User-labelled markers on the selected original signal, with rename/delete
+  controls and PNG export. These annotations are separate from protection
+  events and do not modify measurement CSV files. Markers remain in the
+  current offline view only.
+
+### Changed
+
+- Retain the previously validated 1.3.1 serial communication, protections,
+  output profiles and Windows CI configuration. Live graphs retain one cursor.
+
 ## [1.3.1] - 2026-12-23
 
 ### Added

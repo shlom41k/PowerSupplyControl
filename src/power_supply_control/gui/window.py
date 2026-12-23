@@ -16,6 +16,7 @@ from PySide6.QtWidgets import (
     QStackedWidget, QVBoxLayout, QWidget, QToolButton, QSpinBox, QMenu, QInputDialog,
 )
 
+from .. import __version__
 from ..drivers.base import OutputRange, RegulationMode
 from ..device_names import DeviceNames, normalize_name, usable_serial, instrument_key, MAX_NAME_LENGTH
 from ..protection import HardwareProtection, UNRPolicy, UNRPolicies
@@ -550,8 +551,19 @@ class MainWindow(QMainWindow):
         overall.addLayout(middle, 1)
         self.notice = label("Select a COM port to connect. No instruments are probed automatically.", "muted", True)
         self.notice.setMinimumHeight(30)
-        self.notice.setContentsMargins(14, 5, 14, 5)
-        overall.addWidget(self.notice)
+        self.notice.setContentsMargins(14, 5, 0, 5)
+        self.version_label = label(f"v{__version__}", "muted")
+        self.version_label.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        self.version_label.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Preferred)
+        self.version_label.setContentsMargins(0, 5, 14, 5)
+        self.version_label.setToolTip("PowerSupplyControl version")
+        # Keep the version visible independently of connection/status messages.
+        footer = QHBoxLayout()
+        footer.setContentsMargins(0, 0, 0, 0)
+        footer.setSpacing(12)
+        footer.addWidget(self.notice, 1)
+        footer.addWidget(self.version_label)
+        overall.addLayout(footer)
 
     def _build_detail(self):
         body = self.detail_layout

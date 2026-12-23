@@ -1,6 +1,7 @@
 """Device-local recording controls and synchronized PC-time measurement graphs."""
 from bisect import bisect_left, bisect_right
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
 from datetime import datetime
 from threading import Event
 from math import ceil, floor, isfinite
@@ -8,15 +9,16 @@ from pathlib import Path
 
 import numpy as np
 import pyqtgraph as pg
-from PySide6.QtCore import QDateTime, QPoint, QSize, Qt, QTimer, Signal
+from PySide6.QtCore import QDateTime, QPoint, QPointF, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import QColor, QPainter, QPixmap
 from PySide6.QtWidgets import (
     QBoxLayout, QButtonGroup, QCheckBox, QComboBox, QDateTimeEdit, QDialog, QFileDialog, QHBoxLayout,
-    QLabel, QLayout, QLineEdit, QPushButton, QRadioButton, QSlider, QSizePolicy, QVBoxLayout, QWidget, QToolButton,
+    QDialogButtonBox, QFormLayout, QLabel, QLayout, QLineEdit, QPushButton, QRadioButton, QSlider, QSizePolicy, QVBoxLayout, QWidget, QToolButton,
 )
 
 from ..recording import BLOCK_ROWS, COLUMNS, export_csv
 from ..csv_recording import load_csv, ImportCancelled
+from ..offline_analysis import CursorPoint, UserMarker, delta_text, CHANNEL_UNITS, MAX_MARKER_CAPTION
 from .theme import BLUE, GREEN, POWER, MUTED, OFF_RED, themed, set_property
 from .widgets import compact_button, action_icon
 
@@ -34,6 +36,9 @@ POINT_BUDGET = 4500
 Y_SLIDER_STEPS = 10000
 Y_LIMIT = 1e13
 Y_MIN_SPAN = 1e-12
+CURSOR_A = "#e8c67c"
+CURSOR_B = "#c49af5"
+USER_MARKER = "#49d3dc"
 
 
 class _YLimitEdit(QLineEdit):
@@ -195,6 +200,27 @@ def _style_crosshair(pair, color):
     marker.setBrush(pg.mkBrush(themed("#19212b")))
 
 
+def _archive_cursor_line(name):
+    color = themed(CURSOR_A if name == "A" else CURSOR_B)
+    style = Qt.PenStyle.DashLine if name == "A" else Qt.PenStyle.DashDotLine
+    line = pg.InfiniteLine(angle=90, movable=True,
+                           pen=pg.mkPen(color, width=1.5, style=style),
+                           hoverPen=pg.mkPen(color, width=2.5),
+                           label=name, labelOpts={"color": color,
+                                                   "position": .96 if name == "A" else .88})
+    line.setZValue(20 if name == "A" else 21)
+    line.hide()
+    return line
+
+
+def _style_archive_line(line, name):
+    color = themed(CURSOR_A if name == "A" else CURSOR_B)
+    style = Qt.PenStyle.DashLine if name == "A" else Qt.PenStyle.DashDotLine
+    line.setPen(pg.mkPen(color, width=1.5, style=style))
+    line.setHoverPen(pg.mkPen(color, width=2.5))
+    line.label.setColor(color)
+
+
 class CombinedPlot(CompactPlotWidget):
     """Physical units on three independent Y axes, shared PC-time X axis."""
     def __init__(self):
@@ -218,7 +244,7 @@ class CombinedPlot(CompactPlotWidget):
         self.views = {"voltage": primary, "current": current, "power": power}
         self.axes = {"voltage": item.getAxis("left"), "current": item.getAxis("right"),
                      "power": power_axis}
-        self.curves, self.dots, self.crosshairs = {}, {}, {}
+        self.curves, self.dots, self.crosshairs, self.crosshairs_b = {}, {}, {}, {}
         for key, title, unit, color, _ in CHANNELS:
             axis = self.axes[key]
             axis.unlinkFromView()
@@ -233,11 +259,11 @@ class CombinedPlot(CompactPlotWidget):
             self.views[key].addItem(dots, ignoreBounds=True)
             self.curves[key], self.dots[key] = curve, dots
             self.crosshairs[key] = _crosshair(self.views[key], color)
-        self.cursor = pg.InfiniteLine(angle=90, movable=True,
-                                     pen=pg.mkPen(themed("#e8c67c"), width=1.4, style=Qt.PenStyle.DashLine))
-        primary.addItem(self.cursor, ignoreBounds=True)
-        self.cursor.setZValue(20)
-        self.cursor.hide()
+            self.crosshairs_b[key] = _crosshair(self.views[key], CURSOR_B)
+        self.cursor = _archive_cursor_line("A")
+        self.cursor_b = _archive_cursor_line("B")
+        for line in (self.cursor, self.cursor_b):
+            primary.addItem(line, ignoreBounds=True)
         primary.sigResized.connect(self._align_overlays)
         primary.sigXRangeChanged.connect(self._align_overlays)
         self.apply_theme()
@@ -277,8 +303,9 @@ class CombinedPlot(CompactPlotWidget):
             self.curves[key].setPen(pg.mkPen(ink, width=1.7))
             self.dots[key].setBrush(pg.mkBrush(ink))
             _style_crosshair(self.crosshairs[key], color)
-        self.cursor.setPen(pg.mkPen(themed("#e8c67c"), width=1.4, style=Qt.PenStyle.DashLine))
-        self.cursor.setHoverPen(pg.mkPen(themed("#ffe1a2"), width=2))
+            _style_crosshair(self.crosshairs_b[key], CURSOR_B)
+        _style_archive_line(self.cursor, "A")
+        _style_archive_line(self.cursor_b, "B")
 
     def dispose(self):
         primary = self.views["voltage"]
@@ -342,6 +369,11 @@ class GraphPanel(QWidget):
         self._view = None
         self._cursor_time = None
         self._cursor_enabled = False
+        self._offline_points = {"A": None, "B": None}
+        self.user_markers = []
+        self._user_marker_items = []
+        self._user_marker_signature = None
+        self._annotation_generation = 0
         self._disposed = False
         self._timer = QTimer(self)
         self._timer.setSingleShot(True)
@@ -436,9 +468,10 @@ class GraphPanel(QWidget):
             self.visibility[key] = check
             options.addWidget(check)
         options.addSpacing(6)
-        self.cursor_check = QCheckBox("Cursor")
+        self.cursor_check = QCheckBox("Cursor A" if archive else "Cursor")
         self.cursor_check.toggled.connect(self._toggle_cursor)
-        options.addWidget(self.cursor_check)
+        if not archive:
+            options.addWidget(self.cursor_check)
         self.events_check = QCheckBox("Events")
         self.events_check.setChecked(True)
         self.events_check.toggled.connect(lambda *_: self._draw_events())
@@ -482,6 +515,31 @@ class GraphPanel(QWidget):
         self._toolbar.addLayout(self._leading_controls, 1)
         self._toolbar.addLayout(self._right_controls)
         self.content_layout.addLayout(self._toolbar)
+
+        if archive:
+            analysis = QHBoxLayout()
+            analysis.setSpacing(6)
+            self.cursor_b_check = QCheckBox("Cursor B")
+            self.cursor_b_check.toggled.connect(self._update_cursor)
+            self.cursor_check.setToolTip("Drag A or click near A to select an original sample.")
+            self.cursor_b_check.setToolTip("Drag B or click near B. Differences are B minus A.")
+            analysis.addWidget(self.cursor_check)
+            analysis.addWidget(self.cursor_b_check)
+            analysis.addSpacing(5)
+            self.add_marker_button = _button("Add marker", self._marker_mode_changed)
+            self.add_marker_button.setCheckable(True)
+            self.add_marker_button.setAutoDefault(False)
+            self.add_marker_button.setToolTip("Click a graph to place a labelled marker on an original sample.")
+            self.manage_markers_button = _button("Markers…", self._manage_markers)
+            self.manage_markers_button.setAutoDefault(False)
+            self.manage_markers_button.setToolTip("Rename or delete markers. Markers stay in this view and appear in PNG exports.")
+            analysis.addWidget(self.add_marker_button)
+            analysis.addWidget(self.manage_markers_button)
+            analysis.addStretch()
+            self.marker_status = _muted("0 markers")
+            self.marker_status.setToolTip("Annotations are not written into the source CSV.")
+            analysis.addWidget(self.marker_status)
+            self.content_layout.addLayout(analysis)
 
         self.custom_range = QWidget()
         range_row = QHBoxLayout(self.custom_range)
@@ -575,6 +633,8 @@ class GraphPanel(QWidget):
         self.dots = {}
         self.cursors = {}
         self.crosshairs = {}
+        self.cursors_b = {}
+        self.crosshairs_b = {}
         for key, title, unit, color, _ in CHANNELS:
             axis = PcTimeAxis(orientation="bottom")
             plot = CompactPlotWidget(axisItems={"bottom": axis}, background="#19212b")
@@ -598,9 +658,10 @@ class GraphPanel(QWidget):
             curve.setDownsampling(ds=1, auto=False)
             dots = pg.ScatterPlotItem(pen=None, brush=pg.mkBrush(color), size=4)
             item.addItem(dots, ignoreBounds=True)
-            line = pg.InfiniteLine(angle=90, movable=True,
-                                   pen=pg.mkPen("#e8c67c", width=1.4, style=Qt.PenStyle.DashLine),
-                                   hoverPen=pg.mkPen("#ffe1a2", width=2))
+            line = (_archive_cursor_line("A") if archive else
+                    pg.InfiniteLine(angle=90, movable=True,
+                                    pen=pg.mkPen("#e8c67c", width=1.4, style=Qt.PenStyle.DashLine),
+                                    hoverPen=pg.mkPen("#ffe1a2", width=2)))
             item.addItem(line, ignoreBounds=True)
             line.hide()
             line.sigPositionChanged.connect(lambda changed, k=key: self._line_moved(k, changed.value()))
@@ -609,6 +670,12 @@ class GraphPanel(QWidget):
             self.plots[key], self.curves[key], self.dots[key], self.cursors[key] = plot, curve, dots, line
             if archive:
                 self.crosshairs[key] = _crosshair(item.vb, color)
+                self.crosshairs_b[key] = _crosshair(item.vb, CURSOR_B)
+                line_b = _archive_cursor_line("B")
+                item.addItem(line_b, ignoreBounds=True)
+                line_b.sigPositionChanged.connect(
+                    lambda changed, k=key: self._line_moved(k, changed.value(), "B"))
+                self.cursors_b[key] = line_b
             graphs.addWidget(plot, 1)
             plot.setVisible(self.visibility[key].isChecked())
         if archive:
@@ -619,6 +686,8 @@ class GraphPanel(QWidget):
                 lambda vb, span: self._x_changed("combined", span))
             self.combined_plot.cursor.sigPositionChanged.connect(
                 lambda line: self._line_moved("combined", line.value()))
+            self.combined_plot.cursor_b.sigPositionChanged.connect(
+                lambda line: self._line_moved("combined", line.value(), "B"))
             self.combined_plot.scene().sigMouseClicked.connect(
                 lambda event: self._plot_clicked("combined", event))
             graphs.addWidget(self.combined_plot, 1)
@@ -652,10 +721,14 @@ class GraphPanel(QWidget):
             item.setLabel("left", title, units=unit, color=ink, **{"font-size": "10pt"})
             self.curves[key].setPen(pg.mkPen(ink, width=1.5))
             self.dots[key].setBrush(pg.mkBrush(ink))
-            self.cursors[key].setPen(pg.mkPen(themed("#e8c67c"), width=1.4, style=Qt.PenStyle.DashLine))
-            self.cursors[key].setHoverPen(pg.mkPen(themed("#ffe1a2"), width=2))
-            if key in self.crosshairs:
+            if self.archive:
+                _style_archive_line(self.cursors[key], "A")
+                _style_archive_line(self.cursors_b[key], "B")
                 _style_crosshair(self.crosshairs[key], ink)
+                _style_crosshair(self.crosshairs_b[key], CURSOR_B)
+            else:
+                self.cursors[key].setPen(pg.mkPen(themed("#e8c67c"), width=1.4, style=Qt.PenStyle.DashLine))
+                self.cursors[key].setHoverPen(pg.mkPen(themed("#ffe1a2"), width=2))
 
         if self.combined_plot is not None:
             self.combined_plot.apply_theme()
@@ -664,6 +737,11 @@ class GraphPanel(QWidget):
             self._style_y_sliders()
         self._event_signature = None
         self._draw_events()
+        self._user_marker_signature = None
+        self._draw_user_markers()
+        if self.archive:
+            self.cursor_check.setStyleSheet(f"QCheckBox {{ color: {themed(CURSOR_A)}; }}")
+            self.cursor_b_check.setStyleSheet(f"QCheckBox {{ color: {themed(CURSOR_B)}; }}")
 
     def set_layout_mode(self, combined):
         if self.combined_plot is None or self.combined_mode == bool(combined):
@@ -949,6 +1027,8 @@ class GraphPanel(QWidget):
         self._view = None
         self._cursor_time = None
         self.cursor_check.setChecked(False)
+        if self.archive:
+            self._reset_offline_analysis()
         self.running = False
         if self.collapsed:
             self._running_before_collapse = False
@@ -996,6 +1076,8 @@ class GraphPanel(QWidget):
             snapshot = recording.snapshot(since=None if force else self.revision)
             if snapshot is None:
                 return
+            if self.revision is not None and snapshot.revision != self.revision:
+                self._reset_offline_analysis()
             self.revision, self.running = snapshot.revision, snapshot.running
             self._archive_snapshot = snapshot
             self.rows = data_array(snapshot)
@@ -1097,6 +1179,13 @@ class GraphPanel(QWidget):
         self.cursor_check.setEnabled(has_source and not self.running and visible_n > 0)
         if not self.cursor_check.isEnabled():
             self.cursor_check.setChecked(False)
+        if self.archive:
+            self.cursor_b_check.setEnabled(self.cursor_check.isEnabled())
+            self.add_marker_button.setEnabled(self.cursor_check.isEnabled())
+            if not self.cursor_b_check.isEnabled():
+                self.cursor_b_check.setChecked(False)
+                self.add_marker_button.setChecked(False)
+            self._marker_mode_changed()
         for plot in self.plots.values():
             plot.getViewBox().setMouseEnabled(x=has_source and not self.running,
                                               y=has_source and not self.running)
@@ -1272,6 +1361,7 @@ class GraphPanel(QWidget):
             else:
                 dots[key].setData(x=[], y=[])
         self._draw_events()
+        self._draw_user_markers()
         self._update_cursor()
 
     def _clear_events(self):
@@ -1326,25 +1416,312 @@ class GraphPanel(QWidget):
                         add(view, pg.ScatterPlotItem(x=[ts], y=[values[column-1]],
                             size=11, symbol="d", pen=pg.mkPen(ink, width=2), brush=pg.mkBrush(ink)))
 
+    def _point_in_view(self, point):
+        if self._view is None:
+            return False
+        lo, hi = self._data_bounds()
+        return max(lo, self._view[0]) <= point.timestamp <= min(hi, self._view[1])
+
+    def _reset_offline_analysis(self):
+        self._annotation_generation += 1
+        self._offline_points = {"A": None, "B": None}
+        self._cursor_time = None
+        self.cursor_check.setChecked(False)
+        self.cursor_b_check.setChecked(False)
+        self.add_marker_button.setChecked(False)
+        self.user_markers.clear()
+        self._clear_user_marker_items()
+        self._user_marker_signature = None
+        self._marker_mode_changed()
+        self._update_archive_cursors()
+
+    def _update_archive_cursors(self):
+        """Keep recorded A/B samples fixed on filter, pan, zoom and layout change."""
+        if self._disposed:
+            return
+        self._cursor_guard = True
+        try:
+            texts = []
+            selected = {}
+            for name, check, lines, separate, combined_line, combined in (
+                ("A", self.cursor_check, self.cursors, self.crosshairs,
+                 self.combined_plot.cursor, self.combined_plot.crosshairs),
+                ("B", self.cursor_b_check, self.cursors_b, self.crosshairs_b,
+                 self.combined_plot.cursor_b, self.combined_plot.crosshairs_b),
+            ):
+                point = None
+                if check.isChecked() and not self.running and self._view is not None:
+                    point = self._offline_points[name]
+                    if point is None and len(self.filtered):
+                        lo, hi = self._view
+                        target = lo + (hi-lo)*(.5 if name == "A" else .75)
+                        row = self._nearest_visible_row(target)
+                        if row is not None:
+                            point = self._offline_points[name] = CursorPoint.from_row(row)
+                    if point is None:
+                        texts.append(f"Cursor {name} · No recorded point in the visible interval.")
+                    else:
+                        if name == "A":
+                            self._cursor_time = point.timestamp
+                        selected[name] = point
+                        texts.append(point.reading_text(name) +
+                                     ("" if self._point_in_view(point) else " · outside view"))
+
+                visible = point is not None and self._point_in_view(point)
+                # Do not hide/show an active line in mid-drag: the scene must
+                # retain its mouse grab. Only change visibility when needed.
+                for key, line in lines.items():
+                    if point is not None:
+                        line.setValue(point.timestamp)
+                    line.setVisible(visible and not self.combined_mode and self.visibility[key].isChecked())
+                if point is not None:
+                    combined_line.setValue(point.timestamp)
+                combined_line.setVisible(visible and self.combined_mode)
+                for mode, pairs in ((False, separate), (True, combined)):
+                    for key, (horizontal, marker) in pairs.items():
+                        show = visible and mode == self.combined_mode and self.visibility[key].isChecked()
+                        if show:
+                            value = point.value(key)
+                            horizontal.setValue(value)
+                            marker.setData(x=[point.timestamp], y=[value])
+                        horizontal.setVisible(show)
+                        marker.setVisible(show)
+            if "A" in selected and "B" in selected:
+                texts.append(delta_text(selected["A"], selected["B"]))
+            self.cursor_info.setText("\n".join(texts))
+            self.cursor_info.setVisible(bool(texts))
+        finally:
+            self._cursor_guard = False
+
+    def _marker_mode_changed(self, *_):
+        active = self.add_marker_button.isChecked()
+        set_property(self.add_marker_button, "active", "true" if active else "false")
+        count = len(self.user_markers)
+        self.marker_status.setText("Click a curve…" if active else
+                                   f"{count} marker" + ("" if count == 1 else "s"))
+        self.manage_markers_button.setEnabled(count > 0)
+
+    def _place_marker(self, key, timestamp, scene_pos):
+        if self.running or self._view is None or not self.add_marker_button.isEnabled():
+            return
+        row = self._nearest_visible_row(timestamp)
+        if row is None:
+            self.notify("No recorded point in the visible interval.", True)
+            return
+        point = CursorPoint.from_row(row)
+        generation = self._annotation_generation
+        self.add_marker_button.setChecked(False)
+        self._marker_mode_changed()
+        shown = [k for k, check in self.visibility.items() if check.isChecked()]
+        if key == "combined":
+            # Suggest the signal closest to the click in scene pixels, not
+            # the numeric Y value (the combined curves have independent axes).
+            suggested = min(shown, key=lambda k: abs(
+                self.combined_plot.views[k].mapViewToScene(
+                    QPointF(point.timestamp, point.value(k))).y() - scene_pos.y()))
+            channels = shown
+        else:
+            suggested, channels = key, [key]
+        marker = self._ask_new_marker(point, suggested, channels)
+        if marker is not None and generation == self._annotation_generation and not self._disposed:
+            self._add_user_marker(marker)
+
+    def _ask_new_marker(self, point, suggested, channels):
+        dialog = QDialog(self)
+        dialog.setWindowTitle("Add marker")
+        form = QFormLayout(dialog)
+        form.addRow("Time", _muted(point.local_time()))
+        channel = QComboBox()
+        for key in channels:
+            channel.addItem(f"{key.title()} · {point.value(key):.6g} {CHANNEL_UNITS[key]}", key)
+        channel.setCurrentIndex(channel.findData(suggested))
+        form.addRow("Signal", channel)
+        caption = QLineEdit()
+        caption.setMaxLength(MAX_MARKER_CAPTION)
+        caption.setPlaceholderText("e.g. SSD power on")
+        form.addRow("Caption", caption)
+        actions = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
+        actions.accepted.connect(dialog.accept)
+        actions.rejected.connect(dialog.reject)
+        ok = actions.button(QDialogButtonBox.StandardButton.Ok)
+        ok.setEnabled(False)
+        caption.textChanged.connect(lambda value: ok.setEnabled(bool(value.strip())))
+        form.addRow(actions)
+        dialog.resize(max(360, dialog.minimumSizeHint().width()), dialog.sizeHint().height())
+        caption.setFocus()
+        try:
+            if dialog.exec() == QDialog.DialogCode.Accepted:
+                return UserMarker(point, channel.currentData(), caption.text())
+            return None
+        finally:
+            dialog.deleteLater()
+
+    def _add_user_marker(self, marker):
+        if not self.archive:
+            raise ValueError("User markers are available only in Offline recordings.")
+        self.user_markers.append(marker)
+        self._draw_user_markers()
+        self._marker_mode_changed()
+
+    def _rename_user_marker(self, index, caption):
+        self.user_markers[index] = replace(self.user_markers[index], caption=caption)
+        self._draw_user_markers()
+        self._marker_mode_changed()
+
+    def _delete_user_marker(self, index):
+        del self.user_markers[index]
+        self._draw_user_markers()
+        self._marker_mode_changed()
+
+    def _manage_markers(self):
+        if not self.user_markers:
+            return
+        generation = self._annotation_generation
+        dialog = QDialog(self)
+        dialog.setWindowTitle("User markers")
+        form = QFormLayout(dialog)
+        selector = QComboBox()
+        selector.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        selector.setMinimumContentsLength(26)
+        form.addRow("Marker", selector)
+        details = _muted("")
+        details.setWordWrap(True)
+        form.addRow(details)
+        caption = QLineEdit()
+        caption.setMaxLength(MAX_MARKER_CAPTION)
+        form.addRow("Caption", caption)
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Close)
+        save = buttons.addButton("Save label", QDialogButtonBox.ButtonRole.ApplyRole)
+        delete = buttons.addButton("Delete", QDialogButtonBox.ButtonRole.DestructiveRole)
+        buttons.rejected.connect(dialog.reject)
+        form.addRow(buttons)
+
+        def select(*_):
+            index = selector.currentIndex()
+            valid = generation == self._annotation_generation and 0 <= index < len(self.user_markers)
+            caption.setEnabled(valid)
+            delete.setEnabled(valid)
+            if valid:
+                marker = self.user_markers[index]
+                point = marker.point
+                details.setText(f"{marker.channel.title()} · {point.local_time()} · "
+                                f"{marker.value:.6g} {CHANNEL_UNITS[marker.channel]}")
+                caption.setText(marker.caption)
+            else:
+                details.setText("No markers.")
+                caption.clear()
+            save.setEnabled(valid and bool(caption.text().strip()))
+
+        def rebuild(index):
+            selector.blockSignals(True)
+            selector.clear()
+            for i, marker in enumerate(self.user_markers, 1):
+                selector.addItem(f"{i}. {marker.caption}")
+            selector.setCurrentIndex(min(index, len(self.user_markers)-1))
+            selector.blockSignals(False)
+            select()
+
+        def save_label():
+            if generation == self._annotation_generation and selector.currentIndex() >= 0 and caption.text().strip():
+                index = selector.currentIndex()
+                self._rename_user_marker(index, caption.text())
+                rebuild(index)
+
+        def remove():
+            if generation == self._annotation_generation and selector.currentIndex() >= 0:
+                index = selector.currentIndex()
+                self._delete_user_marker(index)
+                rebuild(index)
+
+        selector.currentIndexChanged.connect(select)
+        caption.textChanged.connect(lambda value: save.setEnabled(
+            generation == self._annotation_generation and selector.currentIndex() >= 0 and bool(value.strip())))
+        save.clicked.connect(save_label)
+        delete.clicked.connect(remove)
+        rebuild(0)
+        dialog.resize(max(420, dialog.minimumSizeHint().width()), dialog.sizeHint().height())
+        try:
+            dialog.exec()
+        finally:
+            dialog.deleteLater()
+
+    def _clear_user_marker_items(self):
+        for view, item in self._user_marker_items:
+            view.removeItem(item)
+        self._user_marker_items.clear()
+
+    def _draw_user_markers(self):
+        if not self.archive or self._disposed or self._view is None:
+            return
+        middle = sum(self._view)/2
+        lo, hi = self._data_bounds()
+        lo, hi = max(lo, self._view[0]), min(hi, self._view[1])
+        visible = tuple((m, m.point.timestamp > middle) for m in self.user_markers
+                        if self.visibility[m.channel].isChecked() and lo <= m.point.timestamp <= hi)
+        signature = (visible, self.combined_mode)
+        if signature == self._user_marker_signature:
+            return
+        self._user_marker_signature = signature
+        self._clear_user_marker_items()
+        ink = themed(USER_MARKER)
+        for marker, on_right in visible:
+            view = (self.combined_plot.views[marker.channel] if self.combined_mode
+                    else self.plots[marker.channel].getViewBox())
+            ts, value = marker.point.timestamp, marker.value
+            dot = pg.ScatterPlotItem(x=[ts], y=[value], size=12, symbol="d",
+                                     pen=pg.mkPen(ink, width=2), brush=pg.mkBrush(ink))
+            caption = pg.TextItem(text=marker.caption, color=ink,
+                                  anchor=(1 if on_right else 0, 1),
+                                  fill=pg.mkBrush(themed("#19212b")))
+            caption.setPos(ts, value)
+            for item in (dot, caption):
+                view.addItem(item, ignoreBounds=True)
+                item.setZValue(35)
+                item.setToolTip(marker.description())
+                self._user_marker_items.append((view, item))
+
     def _toggle_cursor(self, checked):
         self._cursor_enabled = bool(checked and not self.running and len(self.filtered))
+        if self.archive:
+            self._update_cursor()
+            return
         if self._cursor_enabled:
             if self._cursor_time is None:
                 self._cursor_time = sum(self._view)/2
             self._set_cursor(self._cursor_time)
         self._update_cursor()
 
-    def _line_moved(self, key, timestamp):
+    def _line_moved(self, key, timestamp, name="A"):
         visible = self.combined_mode if key == "combined" else not self.combined_mode and self.visibility[key].isChecked()
-        if not self._cursor_guard and self._cursor_enabled and visible:
-            self._set_cursor(float(timestamp))
+        enabled = self._cursor_enabled if name == "A" else self.archive and self.cursor_b_check.isChecked()
+        if not self._cursor_guard and enabled and visible:
+            self._set_cursor(float(timestamp), name)
 
     def _plot_clicked(self, key, event):
-        if not self._cursor_enabled or event.button() != Qt.MouseButton.LeftButton:
+        if event.button() != Qt.MouseButton.LeftButton:
+            return
+        active_plot = self.combined_mode if key == "combined" else (
+            not self.combined_mode and self.visibility[key].isChecked())
+        if not active_plot:
             return
         vb = self.combined_plot.views["voltage"] if key == "combined" else self.plots[key].getViewBox()
-        if vb.sceneBoundingRect().contains(event.scenePos()):
-            self._set_cursor(vb.mapSceneToView(event.scenePos()).x())
+        if not vb.sceneBoundingRect().contains(event.scenePos()):
+            return
+        timestamp = vb.mapSceneToView(event.scenePos()).x()
+        if self.archive and self.add_marker_button.isChecked():
+            self._place_marker(key, timestamp, event.scenePos())
+            return
+        if self.archive:
+            active = [name for name, checked in (("A", self.cursor_check.isChecked()),
+                      ("B", self.cursor_b_check.isChecked())) if checked]
+            if active:
+                # A click moves the nearest enabled cursor; dragging either
+                # line is always explicit. Prefer A for an exact tie.
+                name = min(active, key=lambda n: abs(self._offline_points[n].timestamp-timestamp)
+                           if self._offline_points[n] is not None else 0)
+                self._set_cursor(timestamp, name)
+        elif self._cursor_enabled:
+            self._set_cursor(timestamp)
 
     def _nearest_visible_row(self, timestamp):
         lo, hi = self._view
@@ -1368,15 +1745,22 @@ class GraphPanel(QWidget):
         rows = filtered_rows(self.filtered, lo, hi)
         return rows[int(np.argmin(np.abs(rows[:, 0]-timestamp)))] if len(rows) else None
 
-    def _set_cursor(self, timestamp):
-        if not len(self.filtered):
+    def _set_cursor(self, timestamp, name="A"):
+        if not len(self.filtered) or self._view is None:
             return
         # Snap to the nearest original sample, never a rendered/downsampled point.
         row = self._nearest_visible_row(timestamp)
         if row is None:
             return
-        self._cursor_time = float(row[0])
-        self._update_cursor(row)
+        if self.archive:
+            point = CursorPoint.from_row(row)
+            self._offline_points[name] = point
+            if name == "A":
+                self._cursor_time = point.timestamp
+            self._update_cursor()
+        else:
+            self._cursor_time = float(row[0])
+            self._update_cursor(row)
 
     def _hide_crosshairs(self):
         for pairs in (self.crosshairs, self.combined_plot.crosshairs if self.combined_plot is not None else {}):
@@ -1385,6 +1769,9 @@ class GraphPanel(QWidget):
                 marker.hide()
 
     def _update_cursor(self, row=None):
+        if self.archive:
+            self._update_archive_cursors()
+            return
         self._hide_crosshairs()
         if not self._cursor_enabled or not len(self.filtered):
             for line in self.cursors.values():
@@ -1413,15 +1800,6 @@ class GraphPanel(QWidget):
             if self.combined_plot is not None:
                 self.combined_plot.cursor.setValue(self._cursor_time)
                 self.combined_plot.cursor.setVisible(self.combined_mode)
-            if self.archive:
-                pairs = self.combined_plot.crosshairs if self.combined_mode else self.crosshairs
-                for key, _, _, _, column in CHANNELS:
-                    if self.visibility[key].isChecked():
-                        horizontal, marker = pairs[key]
-                        horizontal.setValue(float(row[column]))
-                        marker.setData(x=[self._cursor_time], y=[float(row[column])])
-                        horizontal.show()
-                        marker.show()
         finally:
             self._cursor_guard = False
         local = datetime.fromtimestamp(self._cursor_time).strftime("%Y-%m-%d %H:%M:%S.%f")[:-3]
@@ -1436,6 +1814,7 @@ class GraphPanel(QWidget):
         self._timer.stop()
         self._range_guard = self._cursor_guard = True
         self._clear_events()
+        self._clear_user_marker_items()
         for plot in self.plots.values():
             plot.close()
         if self.combined_plot is not None:

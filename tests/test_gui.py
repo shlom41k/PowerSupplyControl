@@ -118,6 +118,28 @@ class GuiTests(unittest.TestCase):
         edit.selectAll()
         QTest.keyClicks(edit, str(value))
 
+    def test_application_version_visible_independently_of_status(self):
+        from src.power_supply_control import __version__
+
+        w = self.window
+        for mode in ("light", "dark"):
+            w.theme_buttons[mode].click()
+            QTest.qWait(40)
+            for message, error in (("Connected", False),
+                                   ("Connection error. " * 20, True)):
+                w._notify(message, error=error)
+                QTest.qWait(40)
+                self.assertEqual(w.notice.text(), message)
+                self.assertEqual(w.version_label.text(), f"v{__version__}")
+                self.assertTrue(w.version_label.isVisible())
+                self.assertEqual(w.version_label.objectName(), "muted")
+                self.assertTrue(w.version_label.alignment() & Qt.AlignmentFlag.AlignRight)
+                self.assertGreaterEqual(w.version_label.geometry().left(),
+                                        w.notice.geometry().right())
+                self.assertGreaterEqual(w.version_label.width(),
+                                        w.version_label.sizeHint().width())
+        w._notify("Ready")
+
     def test_read_one_scpi_error_from_selected_device(self):
         w = self.window
         self.ready("COM35")

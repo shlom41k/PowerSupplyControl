@@ -17,6 +17,7 @@ try:
     from src.power_supply_control.gui.plot import ArchiveDialog, GraphPanel, connectivity, envelope_indices
     from src.power_supply_control.gui.theme import apply_theme
     from src.power_supply_control.recording import Recording, export_csv
+    from src.power_supply_control.offline_analysis import UserMarker
 except ImportError:
     QApplication = None
 
@@ -178,8 +179,10 @@ class GraphTests(unittest.TestCase):
             p = d.panel
             p.mode.setCurrentIndex(p.mode.findData("last"))
             QTest.qWait(50)
-            controls = [p.clear_button, *p.visibility.values(), p.cursor_check, *self.filter_controls(p)]
+            controls = [p.clear_button, *p.visibility.values(), *self.filter_controls(p)]
+            analysis = [p.cursor_check, p.cursor_b_check, p.add_marker_button, p.manage_markers_button]
             self.assert_same_row(p, controls)
+            self.assert_same_row(p, analysis)
             old_height = p.plot_area.height()
             d.resize(1400, 850)
             QTest.qWait(50)
@@ -188,6 +191,7 @@ class GraphTests(unittest.TestCase):
             d.resize(640, 600)
             QTest.qWait(50)
             self.assert_controls_fit(p, controls)
+            self.assert_same_row(p, analysis)
             self.assert_same_row(p, self.filter_controls(p))
             self.assertLess(p.clear_button.mapTo(p, p.clear_button.rect().center()).y(),
                             p.mode.mapTo(p, p.mode.rect().center()).y())
@@ -203,6 +207,119 @@ class GraphTests(unittest.TestCase):
             self.assertFalse(p.run_button.isEnabled())
         finally:
             d.panel.dispose()
+            d.close()
+            d.deleteLater()
+            QTest.qWait(20)
+
+    def test_offline_dual_cursors_and_independent_marker_lifecycle(self):
+        self.populate()
+        d = ArchiveDialog()
+        self.assertFalse(hasattr(self.panel, "cursor_b_check"))
+        self.assertFalse(hasattr(self.panel, "add_marker_button"))
+        try:
+            d.set_entries([(self.session, "E3645A", "COM35")])
+            d.resize(1100, 750)
+            d.show()
+            QTest.qWait(50)
+            p = d.panel
+            p.cursor_check.setChecked(True)
+            p.cursor_b_check.setChecked(True)
+            p._set_cursor(1760000020.1)
+            p.cursors_b["current"].setValue(1760000028.4)
+            for line in p.cursors.values():
+                self.assertAlmostEqual(line.value(), 1760000020)
+            for line in p.cursors_b.values():
+                self.assertAlmostEqual(line.value(), 1760000028)
+            self.assertIn("Δt +8.000 s", p.cursor_info.text())
+            self.assertIn("ΔU +8 V", p.cursor_info.text())
+            self.assertIn("ΔI +0 A", p.cursor_info.text())
+            self.assertIn("ΔP +4 W", p.cursor_info.text())
+            self.assertAlmostEqual(p.crosshairs_b["power"][0].value(), 14.)
+
+            # Place a labelled CURRENT marker using the real click path.
+            saved = self.session.recording.snapshot().data
+            vb = p.plots["current"].getViewBox()
+            plot = p.plots["current"]
+            pos = plot.mapFromScene(vb.mapViewToScene(QPointF(1760000023.1, .5)))
+            def label(point, suggested, keys):
+                self.assertEqual(suggested, "current")
+                self.assertEqual(keys, ["current"])
+                self.assertAlmostEqual(point.timestamp, 1760000023)
+                return UserMarker(point, suggested, "Включение SSD")
+            with patch.object(p, "_ask_new_marker", side_effect=label) as ask:
+                p.add_marker_button.click()
+                self.assertTrue(p.add_marker_button.isChecked())
+                QTest.mouseClick(plot.viewport(), Qt.MouseButton.LeftButton, pos=pos)
+                QTest.qWait(30)
+                ask.assert_called_once()
+            self.assertFalse(p.add_marker_button.isChecked())
+            self.assertEqual(len(p.user_markers), 1)
+            self.assertEqual(len(p._user_marker_items), 2)
+            self.assertEqual(p.user_markers[0].caption, "Включение SSD")
+            self.assertEqual(p.user_markers[0].value, .5)
+            self.assertIn("1 marker", p.marker_status.text())
+            # Marker placement must not move the measuring cursors.
+            self.assertEqual(p._offline_points["A"].timestamp, 1760000020)
+            self.assertEqual(p._offline_points["B"].timestamp, 1760000028)
+
+            d.display_mode.setCurrentIndex(1)
+            QTest.qWait(40)
+            self.assertAlmostEqual(p.combined_plot.cursor.value(), 1760000020)
+            self.assertAlmostEqual(p.combined_plot.cursor_b.value(), 1760000028)
+            self.assertAlmostEqual(p.combined_plot.crosshairs_b["power"][0].value(), 14.)
+            self.assertTrue(all(view is p.combined_plot.views["current"] for view, _ in p._user_marker_items))
+            # A combined marker chooses by closest scene-Y, with other
+            # visible channels available for a manual choice.
+            cview = p.combined_plot.views["voltage"]
+            y = p.combined_plot.views["power"].mapViewToScene(QPointF(1760000025, 12.5)).y()
+            xpos = cview.mapViewToScene(QPointF(1760000025, 25)).x()
+            with patch.object(p, "_ask_new_marker", return_value=None) as ask:
+                p.add_marker_button.click()
+                p._place_marker("combined", 1760000025, QPointF(xpos, y))
+                ask.assert_called_once()
+                self.assertEqual(set(ask.call_args.args[2]), {"voltage", "current", "power"})
+            self.assertEqual(len(p.user_markers), 1)
+
+            # A user marker is independent of the protection-events toggle.
+            p.visibility["current"].setChecked(False)
+            self.assertEqual(len(p._user_marker_items), 0)
+            p.visibility["current"].setChecked(True)
+            self.assertEqual(len(p._user_marker_items), 2)
+            p.events_check.setChecked(False)
+            self.assertEqual(len(p._user_marker_items), 2)
+            p.mode.setCurrentIndex(p.mode.findData("last"))
+            p.interval.setCurrentIndex(p.interval.findData(10))
+            self.assertIn("outside view", p.cursor_info.text())
+            self.assertEqual(len(p._user_marker_items), 0)
+            self.assertEqual(p._offline_points["A"].timestamp, 1760000020)
+            self.assertEqual(p._offline_points["B"].timestamp, 1760000028)
+            p.mode.setCurrentIndex(p.mode.findData("all"))
+            self.assertEqual(len(p._user_marker_items), 2)
+            self.assertIn("Δt +8.000 s", p.cursor_info.text())
+
+            p._rename_user_marker(0, "Включение DDR")
+            self.assertEqual(p.user_markers[0].caption, "Включение DDR")
+            p.cursor_check.setChecked(False)
+            self.assertFalse(p.combined_plot.cursor.isVisible())
+            self.assertTrue(p.combined_plot.cursor_b.isVisible())
+            self.assertNotIn("Δt", p.cursor_info.text())
+            p.cursor_check.setChecked(True)
+            with TemporaryDirectory() as directory:
+                png = Path(directory) / "annotated.png"
+                p.save_png(png)
+                self.assertFalse(QImage(str(png)).isNull())
+            self.assertEqual(self.session.recording.snapshot().data, saved)
+            p._delete_user_marker(0)
+            self.assertEqual(p.user_markers, [])
+            self.assertFalse(p.manage_markers_button.isEnabled())
+            self.assertEqual(len(p._user_marker_items), 0)
+            p.bind(None)
+            self.assertFalse(p.cursor_check.isChecked())
+            self.assertFalse(p.cursor_b_check.isChecked())
+            self.assertEqual(p._offline_points, {"A": None, "B": None})
+            self.assertFalse(p.add_marker_button.isEnabled())
+        finally:
+            d.dispose()
             d.close()
             d.deleteLater()
             QTest.qWait(20)

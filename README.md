@@ -8,12 +8,12 @@
 
 It provides a single workspace for multiple instruments, making it convenient to set up laboratory measurements, observe the behavior of a device under test and analyze voltage, current and power over time.
 
-**Version:** 1.3.1 · **Platform:** Windows · **Python:** 3.14 (CI), 3.15 (optional local build)
+**Version:** 1.3.2 · **Platform:** Windows · **Python:** 3.14 (CI), 3.15 (optional local build)
 
 ## Main window
 
 <p align="center">
-  <img src="./data/main.png" alt="PowerSupplyControl main window" width="100%">
+  <img src="./data/main.png" alt="PowerSupplyControl main window"">
 </p>
 
 ## Main features
@@ -56,6 +56,8 @@ Review load and hardware protection settings before RUN. A saved profile does no
 - Collapse the Graphs panel without stopping acquisition or recording.
 - View protection event markers and export graphs to PNG or original measurement data to CSV.
 - Open previously saved CSV files or session recordings in **Offline recordings**. Display curves separately or together, adjust their Y-axis scales independently and inspect original samples with crosshair cursors.
+- Offline **Cursor A / Cursor B** independently snap to real measurements. The signed B−A differences include time, voltage, current and power; selections remain fixed during zoom, filtering and display-mode changes.
+- Offline **Add marker** places a labelled point on a selected signal; **Markers…** lets you rename or delete it. Labels support Unicode and are included in PNG exports. Markers are held in the current offline view, not in the CSV, and are cleared when the source changes or the viewer closes.
 
 The main window uses peak-preserving display reduction for large recordings, while offline analysis and CSV export retain the full available measurement resolution.
 
@@ -158,7 +160,7 @@ dist/PowerSupplyControl.exe
 
 The target computer does not need Python installed. Use a writable application directory for daily logging and local profiles, and install the appropriate USB-to-serial adapter driver if required.
 
-The project also includes a GitLab CI configuration for automated tests, Windows EXE builds and a packaged application smoke test with simulated single-output RS-232, dual-output RS-232 and Ethernet instruments. See [RELEASE_1_3_1.md](RELEASE_1_3_1.md) for the Windows build, CI and release checks.
+The project also includes a GitLab CI configuration for automated tests, Windows EXE builds and a packaged application smoke test with simulated single-output RS-232, dual-output RS-232 and Ethernet instruments.
 
 ## Version history
 
