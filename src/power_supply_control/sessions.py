@@ -25,7 +25,7 @@ from .drivers.factory import create_driver
 from .identity import DeviceIdentity
 from .memory import (ConfigurationObservation, RecalledSlot, list_memory, recall_slots,
                      REFRESH_VOLTAGE, REFRESH_CURRENT)
-from .protection import CCMonitor, HardwareProtection, ProtectionStatus, UNRPolicy, validate_timeout
+from .protection import CCMonitor, DPS150CCPolicy, HardwareProtection, ProtectionStatus, UNRPolicy, validate_timeout
 from .progress import MemoryProgress, ReadingProgress
 from .recording import Recording
 from .registry import DeviceProfile, DeviceRegistry
@@ -33,6 +33,9 @@ from .state_reader import acquire_state
 from .transport.base import Transport, ConnectionInterface
 from .transport.ethernet_transport import EthernetSettings, EthernetTransport
 from .transport.serial_transport import SerialSettings, SerialTransport
+from .transport.dps150_transport import DPS150Settings, DPS150Transport
+from .transport.dps150_protocol import DPS150Snapshot, DPS150Protection
+from .drivers.fnirsi_dps150 import FnirsiDPS150Driver
 
 
 class PollingMode(StrEnum):
@@ -43,6 +46,7 @@ class PollingMode(StrEnum):
 FULL_POLL_SECONDS = 2.0
 SLOW_DELAYS_MS = (500, 1000, 2000, 5000, 10000)
 FAST_DELAYS_MS = (20, 50, 100, 150, 200, 250, 500, 750, 1000, 2000, 5000, 10000)
+DPS150_DELAYS_MS = (100, 200, 250, 500, 1000, 2000, 5000, 10000)
 
 
 def validate_poll_interval(interval: float, mode: PollingMode = PollingMode.SLOW) -> float:
@@ -86,6 +90,7 @@ class SessionSnapshot:
     verification_pending: bool = False
     alias: str | None = None
     interface: ConnectionInterface = ConnectionInterface.RS232
+    dps150: DPS150Snapshot | None = None
 
     @property
     def device_name(self) -> str | None:
@@ -165,19 +170,21 @@ class DeviceSession:
     not block or call join(). At most one user command is outstanding per device.
     """
 
-    def __init__(self, settings: SerialSettings | NetworkSessionSettings, registry: DeviceRegistry,
+    def __init__(self, settings: SerialSettings | NetworkSessionSettings | DPS150Settings, registry: DeviceRegistry,
                  transport_factory: Callable[..., Transport],
                  *, poll_interval: float, display: bool, refresh_on_connect: bool = False,
                  poll_mode: PollingMode = PollingMode.SLOW, activity_log: ActivityLog | None = None,
                  protect: bool = False, previous_protection: ProtectionStatus | None = None,
                  name_lookup: Callable[[DeviceIdentity, str], str | None] | None = None,
-                 unr_lookup: Callable[[DeviceIdentity, str], UNRPolicy] | None = None):
+                 unr_lookup: Callable[[DeviceIdentity, str], UNRPolicy] | None = None,
+                 dps150_cc_lookup: Callable[[DeviceIdentity, str], DPS150CCPolicy] | None = None):
         self.settings = settings
         self.activity_log = activity_log
         self.session_id = uuid4().hex
         self._registry = registry
         self._name_lookup = name_lookup
         self._unr_lookup = unr_lookup
+        self._dps150_cc_lookup = dps150_cc_lookup
         self._transport_factory = transport_factory
         self._poll_mode = PollingMode(poll_mode)
         self._interval = validate_poll_interval(poll_interval, self._poll_mode)
@@ -187,10 +194,21 @@ class DeviceSession:
         self.recording = Recording(gap_seconds=max(5.0, poll_interval*3))
         self._snapshot = SessionSnapshot(settings.port, SessionStatus.CONNECTING,
                                          operation="Connect", interface=ConnectionInterface.ETHERNET
-                                         if isinstance(settings, NetworkSessionSettings) else ConnectionInterface.RS232)
-        self._protect = protect
+                                         if isinstance(settings, NetworkSessionSettings) else ConnectionInterface.USB
+                                         if isinstance(settings, DPS150Settings) else ConnectionInterface.RS232)
+        self._dps150_driver = None
+        # _protect retains its SCPI-only meaning. Binary supervision and
+        # single-device profiles never enter a SCPI short-poll/control path.
+        self._binary_protect = isinstance(settings, DPS150Settings)
+        self._protect = protect and not self._binary_protect
         self._cc_monitor = CCMonitor()
-        if protect:
+        if self._binary_protect:
+            policy = (replace(previous_protection, hardware=None, off_verified=False, auto_thresholds=False)
+                      if previous_protection else
+                      ProtectionStatus(auto_thresholds=False, cc_enabled=DPS150CCPolicy().enabled,
+                                       cc_timeout_ms=DPS150CCPolicy().timeout_ms))
+            self._snapshot = replace(self._snapshot, protection=policy)
+        elif protect:
             self._snapshot = replace(self._snapshot, protection=
                 replace(previous_protection, hardware=None, off_verified=False) if previous_protection else ProtectionStatus())
         self._dual = None
@@ -269,6 +287,8 @@ class DeviceSession:
             s = self._snapshot
             connection = ({"host": self.settings.network.host, "tcp_port": self.settings.network.port}
                           if isinstance(self.settings, NetworkSessionSettings) else
+                          {"baudrate": 115200, "framing": "8N1", "rtscts": True, "protocol": "DPS150 binary"}
+                          if isinstance(self.settings, DPS150Settings) else
                           {"baudrate": self.settings.baudrate,
                            "framing": f"{self.settings.bytesize}{self.settings.parity}{self.settings.stopbits}",
                            "dsrdtr": self.settings.dsrdtr,
@@ -301,9 +321,26 @@ class DeviceSession:
         self._log_context("connect_requested")
         self._thread.start()
 
+    @staticmethod
+    def _binary_observations(raw):
+        return tuple(ConfigurationObservation(p.number, p.voltage, p.current,
+                    OutputRange.FIXED, raw.received_utc, "read") for p in raw.presets)
+
     def _publish(self, **changes) -> None:
         with self._condition:
             previous = self._snapshot
+            if self._dps150_driver is not None and "state" in changes:
+                raw = self._dps150_driver.last_snapshot
+                changes["dps150"] = (raw if changes["state"] is not None and raw is not None
+                                     and raw.received_utc == changes["state"].timestamp_utc else None)
+                # Every genuine full DPS snapshot already contains M1–M6.
+                # Publish atomic V/I + memory together, never SCPI-style
+                # recall scanning or a separate read of each slot.
+                observed = changes["dps150"]
+                changes["memory"] = (tuple(MemorySlotInfo(p.number, False) for p in observed.presets)
+                                     if observed is not None else ())
+                changes["configurations"] = (self._binary_observations(observed)
+                                             if observed is not None else ())
             self._snapshot = replace(previous, **changes)
             current = self._snapshot
             if current.status != SessionStatus.READY:
@@ -360,12 +397,14 @@ class DeviceSession:
         with self._condition:
             return self._profile_token is not None
 
-    def reserve_profile(self):
+    def reserve_profile(self, *, allow_binary=False):
         """Exclusive physical-session ownership for an output profile."""
         with self._condition:
             controller = self._dual or self
             snap = self.snapshot
-            if (not self._protect or self._stop or snap.status != SessionStatus.READY
+            binary_supported = (allow_binary is True and self._binary_protect and snap.profile is not None
+                                and snap.profile.capabilities.binary_thresholds and snap.dps150 is not None)
+            if (not (self._protect or binary_supported) or self._stop or snap.status != SessionStatus.READY
                     or snap.operation is not None or snap.verification_pending
                     or controller._request is not None or controller._running
                     or self._profile_token is not None):
@@ -439,6 +478,11 @@ class DeviceSession:
         self._thread.join(timeout)
         return not self.alive
 
+    def _binary_trip_blocks(self, name):
+        return (self._binary_protect and self.snapshot.protection.trip_reason
+                and name in ("Output ON", "Setpoints", "Set DPS-150 protection",
+                             "Set CC protection", "Range", "Save slot", "Recall slots"))
+
     def _submit(self, name: str, fn: Callable[[PowerSupplyDriver], _Result], *, start_capture=False,
                 parameters=None) -> Future:
         with self._condition:
@@ -453,9 +497,11 @@ class DeviceSession:
                 if (self._protect and self._snapshot.protection.trip_reason and
                         name in ("Output ON", "Range", "Save slot", "Recall slots", "Refresh configurations")):
                     raise SessionUnavailable("TRIPPED: reset protection first.")
+                if self._binary_trip_blocks(name):
+                    raise ControlRejected("TRIPPED: reset protection first.")
                 if self._request is not None or self._running:
                     raise SessionBusy(f"{self.settings.port}: another command is in progress.")
-            except SessionUnavailable as exc:
+            except (SessionUnavailable, ControlRejected) as exc:
                 self._log("command_result", command=name, command_id=command_id,
                           outcome="rejected", error=str(exc))
                 raise
@@ -465,7 +511,7 @@ class DeviceSession:
                     self.recording.start()
                     state = self._snapshot.state
                     # Record a real cached pre-ON measurement, never fabricate a sample.
-                    if self._protect and state is not None and not self._snapshot.verification_pending:
+                    if (self._protect or self._binary_protect) and state is not None and not self._snapshot.verification_pending:
                         self.recording.append(state.timestamp_utc.timestamp(),
                                               state.measured_voltage, state.measured_current)
                     self._log("graph_run", automatic=True)
@@ -501,6 +547,8 @@ class DeviceSession:
 
     def get_setpoints(self) -> Future[DeviceState]:
         def run(d):
+            if isinstance(d, FnirsiDPS150Driver):
+                return self._state_result(d.read_state())
             before = self.snapshot.state
             state = d.read_setpoints_only(before)
             if (state.voltage_setpoint, state.current_limit) != (before.voltage_setpoint, before.current_limit):
@@ -510,7 +558,7 @@ class DeviceSession:
         return self._submit("Get setpoints", run)
 
     def _update_protection(self, **changes):
-        if self._protect:
+        if self._protect or self._binary_protect:
             previous = self.snapshot.protection
             updated = replace(previous, **changes)
             if updated != previous:
@@ -531,6 +579,16 @@ class DeviceSession:
         return self._submit("Read hardware protection",
                             lambda d: _Result(value=self._read_protection(d)))
 
+    def validate_dps150_profile(self, pairs):
+        """Single read-only command, executed under the normal reservation."""
+        if not self._binary_protect:
+            raise ControlRejected("DPS-150 profile validation requires a binary session.")
+        pairs = tuple(pairs)
+        def run(d):
+            raw = d.validate_profile_pairs(pairs)
+            return _Result(value=raw, state=d.device_state(raw))
+        return self._submit("Validate binary profile", run)
+
     def validate_profile_voltage_window(self, minimum, maximum):
         """Read dynamic N5700 voltage limits without changing any settings."""
         def run(d):
@@ -539,6 +597,8 @@ class DeviceSession:
         return self._submit("Validate profile voltage window", run)
 
     def _observe(self, d, state, *, sampled=True):
+        if self._binary_protect:
+            return self._observe_binary(d, state)
         if not self._protect:
             return state
         settings = self.snapshot.protection
@@ -551,6 +611,71 @@ class DeviceSession:
             return state
         reason = self._cc_monitor.observe(state, settings, monotonic())
         return self._shutdown_trip(d, state, reason, sampled=sampled) if reason else state
+
+    def _latch_binary_trip(self, reason, state=None):
+        """One latch and one marker (when recording); use only actual samples."""
+        if self.snapshot.protection.trip_reason is not None:
+            return
+        self._cc_monitor.reset()
+        detection = datetime.now(timezone.utc).timestamp()
+        sample = (state.timestamp_utc.timestamp(), state.measured_voltage,
+                  state.measured_current, state.measured_power) if state is not None else None
+        self._active_trip_event = self.recording.add_event(detection, reason, sample=sample)
+        self._update_protection(trip_reason=reason, off_verified=False)
+        self._log("protection_trip", reason=reason,
+                  output_enabled=state.output_enabled if state is not None else None,
+                  condition_register=state.condition_register if state is not None else None,
+                  faults=state.faults if state is not None else None,
+                  regulation_mode=state.regulation_mode.value if state is not None else None,
+                  voltage_v=state.measured_voltage if state is not None else None,
+                  current_a=state.measured_current if state is not None else None)
+
+    def _confirm_binary_off(self, verified):
+        self.recording.confirm_event(self._active_trip_event, off_verified=verified)
+        previous = self.snapshot.protection.off_verified
+        self._update_protection(off_verified=verified)
+        if verified != previous:
+            self._log("protection_shutdown", output_off_verified=verified)
+
+    def _latch_binary_failure(self, driver):
+        raw = driver.failure_observation
+        if raw is not None:
+            state = driver.device_state(raw)
+            reason = ", ".join(state.faults) or "COMMUNICATION / VERIFICATION FAILURE"
+            self._latch_binary_trip(reason, state)
+        else:
+            self._latch_binary_trip("COMMUNICATION / VERIFICATION FAILURE")
+        # Loss of a fresh reply invalidates previous confirmation until the
+        # failure shutdown path establishes another real OFF flag.
+        self._confirm_binary_off(False)
+
+    def _observe_binary(self, d, state):
+        settings = self.snapshot.protection
+        reason = settings.trip_reason
+        if not reason:
+            reason = self._cc_monitor.observe(state, settings, monotonic())
+            if not reason:
+                return state
+            self._latch_binary_trip(reason, state)
+        if not state.output_enabled:
+            # Already OFF (including hardware that shut itself down), so no
+            # redundant OFF packet or speculative hardware fault clear.
+            self._confirm_binary_off(True)
+            return state
+        self._confirm_binary_off(False)
+        # Preserve an actual ON sample and explicitly avoid a SCPI status
+        # pre-read/partial synthetic state. The driver owns the OFF packet.
+        self._publish(state=state, samples=self.snapshot.samples+1,
+                      full_state_timestamp=state.timestamp_utc)
+        try:
+            after = d.shutdown_observed_trip(state)
+            if after.output_enabled:
+                raise CommandVerificationError("Output resumed after trip shutdown.")
+        except Exception:
+            self._confirm_binary_off(False)
+            raise
+        self._confirm_binary_off(True)
+        return after
 
     def _shutdown_trip(self, d, state, reason, *, sampled=True):
         # One event per latch, even if OFF enforcement must be repeated.
@@ -600,12 +725,15 @@ class DeviceSession:
     def set_software_protection(self, *, enabled: bool, timeout_ms: int,
                                 unr_policy: UNRPolicy | None = None) -> Future:
         validate_timeout(timeout_ms)
-        if not self._protect:
+        if not (self._protect or self._binary_protect):
             raise ControlRejected("Protection not enabled for this session.")
         if not isinstance(enabled, bool):
             raise ControlRejected("CC enable must be Boolean.")
         def run(d):
-            state = self._confirmed_state(d)
+            # Apply a binary policy only after a fresh observation under the
+            # old policy. A due trip cannot be erased by changing its timer.
+            state = (self._observe(d, d.read_state()) if self._binary_protect
+                     else self._confirmed_state(d))
             if self.snapshot.protection.trip_reason:
                 raise ControlRejected("Reset trip before changing CC settings.")
             policy = self.snapshot.protection
@@ -620,7 +748,10 @@ class DeviceSession:
             self._update_protection(**changes)
             if (policy.cc_enabled, policy.cc_timeout_ms) != (enabled, timeout_ms):
                 self._cc_monitor.reset()
-            return _Result(value=state, refresh_now=True)
+            # Binary result is a genuine snapshot; the common result path
+            # observes it under the new policy and immediately polls again.
+            return (_Result(value=state, state=state, refresh_now=True) if self._binary_protect
+                    else _Result(value=state, refresh_now=True))
         return self._submit("Set CC protection", run, parameters={"enabled": enabled, "timeout_ms": timeout_ms,
                                                                "unr_policy": asdict(unr_policy) if unr_policy else None})
 
@@ -640,11 +771,14 @@ class DeviceSession:
             **asdict(hardware), "auto_thresholds": auto_thresholds})
 
     def reset_trip(self) -> Future:
-        if not self._protect or not self.snapshot.protection.trip_reason:
+        if not (self._protect or self._binary_protect) or not self.snapshot.protection.trip_reason:
             raise ControlRejected("No latched protection trip.")
         def run(d):
-            state = d.clear_protection_trip()
-            self._read_protection(d)
+            if self._binary_protect:
+                state = d.reset_software_latch_preflight()
+            else:
+                state = d.clear_protection_trip()
+                self._read_protection(d)
             self._cc_monitor.reset()
             self._active_trip_event = None
             self._update_protection(trip_reason=None, off_verified=True)
@@ -655,7 +789,7 @@ class DeviceSession:
     def set_setpoints(self, *, voltage: float | None = None,
                       current: float | None = None, allow_live: bool = False,
                       expected_output: bool | None = None,
-                      expected_range: OutputRange | None = None) -> Future[DeviceState]:
+                      expected_range: OutputRange | None = None, profile_guard=None) -> Future[DeviceState]:
         def run(d):
             if self._protect:
                 before = self._confirmed_state(d)
@@ -681,7 +815,8 @@ class DeviceSession:
                              verified_before=before, compact=True)
                 return _Result(value=state, state=state, partial=True, verify_after="status")
             return self._state_result(d.set_setpoints(voltage=voltage, current=current, allow_live=allow_live,
-                            expected_output=expected_output, expected_range=expected_range))
+                            expected_output=expected_output, expected_range=expected_range,
+                            **({"profile_guard": profile_guard} if self._binary_protect and profile_guard is not None else {})))
         return self._submit("Setpoints", run,
             parameters={"voltage_v": voltage, "current_limit_a": current, "allow_live": allow_live,
                         "expected_output": expected_output, "expected_range": expected_range})
@@ -701,7 +836,7 @@ class DeviceSession:
                    expected_voltage: float | None = None,
                    expected_current: float | None = None,
                    expected_range: OutputRange | None = None,
-                   auto_record: bool = False) -> Future[DeviceState]:
+                   auto_record: bool = False, profile_guard=None) -> Future[DeviceState]:
         if not isinstance(enabled, bool):
             raise ControlRejected("Output state must be a Boolean.")
         if enabled and confirm_output_on is not True:
@@ -714,6 +849,14 @@ class DeviceSession:
                           full_state_timestamp=state.timestamp_utc)
 
         def run(d: PowerSupplyDriver) -> _Result:
+            if self._binary_protect and not enabled:
+                # Observe the actual pre-OFF flag and any fault before the
+                # instrument can clear it on OFF. Reuse that same observation
+                # for shutdown rather than issuing a second preflight.
+                before = self._observe(d, d.read_state())
+                if before.output_enabled:
+                    before = d.shutdown_observed_trip(before)
+                return self._state_result(before)
             if self._protect:
                 if not enabled:
                     # Never insert a pre-read ahead of OFF. The last measured
@@ -752,7 +895,8 @@ class DeviceSession:
             return self._state_result(d.set_output_state(
                 enabled, expected_voltage=expected_voltage,
                 expected_current=expected_current, expected_range=expected_range,
-                before_enable=pre_enable if enabled and auto_record else None))
+                before_enable=pre_enable if enabled and auto_record else None,
+                **({"profile_guard": profile_guard} if self._binary_protect and profile_guard is not None else {})))
 
         return self._submit("Output ON" if enabled else "Output OFF", run,
                             start_capture=enabled and auto_record,
@@ -761,6 +905,10 @@ class DeviceSession:
 
     def read_memory(self, *, display: bool = False) -> Future[tuple[MemorySlotInfo, ...]]:
         def run(d: PowerSupplyDriver) -> _Result:
+            if self._binary_protect:
+                raw = d.read_snapshot()
+                slots = tuple(MemorySlotInfo(p.number, False) for p in raw.presets)
+                return _Result(value=slots, state=d.device_state(raw), memory=slots)
             slots = tuple(list_memory(d, display=display, on_progress=self._progress))
             return _Result(value=slots, memory=slots)
         return self._submit("Read memory names", run)
@@ -787,8 +935,15 @@ class DeviceSession:
                 self._log_state(state, full_state_timestamp=state.timestamp_utc,
                                 event="memory_observation", slot=slot, source=source)
 
-    def save_slot(self, slot: int, *, confirm_overwrite: bool = False) -> Future[DeviceState]:
+    def save_slot(self, slot: int, *, confirm_overwrite: bool = False,
+                  expected=None, expected_working=None) -> Future[DeviceState]:
         def run(d: PowerSupplyDriver) -> _Result:
+            if self._binary_protect:
+                state = d.save_memory_slot(slot, confirm_overwrite=confirm_overwrite,
+                                           expected=expected, expected_working=expected_working)
+                self._log("memory_observation", slot=slot, source="save",
+                          voltage_setpoint_v=state.voltage_setpoint, current_limit_a=state.current_limit)
+                return self._state_result(state)
             # A failed overwrite can leave content uncertain. Drop previous observation.
             if confirm_overwrite is True:
                 self._forget_observations((slot,))
@@ -798,9 +953,17 @@ class DeviceSession:
         return self._submit("Save slot", run, parameters={"slot": slot})
 
     def recall_slots(self, slots: Sequence[int], *, confirm_unloaded: bool = False,
-                     display: bool = False) -> Future[tuple[RecalledSlot, ...]]:
+                     display: bool = False, expected=None) -> Future[tuple[RecalledSlot, ...]]:
         selected = tuple(slots)
         def run(d: PowerSupplyDriver) -> _Result:
+            if self._binary_protect:
+                if len(selected) != 1:
+                    raise ControlRejected("Recall exactly one DPS-150 memory slot.")
+                slot = selected[0]
+                state = d.recall_memory_slot(slot, confirm_unloaded=confirm_unloaded, expected=expected)
+                self._log("memory_observation", slot=slot, source="recall",
+                          voltage_setpoint_v=state.voltage_setpoint, current_limit_a=state.current_limit)
+                return _Result(value=(RecalledSlot(slot, state),), state=state)
             if confirm_unloaded is True:
                 self._forget_observations(selected)
             def completed(r):
@@ -856,7 +1019,12 @@ class DeviceSession:
         return _Result(value=result, state=state)
 
     def refresh_configurations(self, *, confirm_unloaded: bool = False,
-                               display: bool = True) -> Future[tuple[RecalledSlot, ...]]:
+                               display: bool = True) -> Future[tuple[RecalledSlot, ...] | tuple[ConfigurationObservation, ...]]:
+        if self._binary_protect:
+            def read_binary(d):
+                raw = d.read_snapshot()
+                return _Result(value=self._binary_observations(raw), state=d.device_state(raw))
+            return self._submit("Refresh configurations", read_binary)
         if confirm_unloaded is not True:
             raise ControlRejected("Explicit unloaded-bench confirmation required.")
         return self._submit("Refresh configurations",
@@ -875,8 +1043,27 @@ class DeviceSession:
                 break
             sleep(min(self._interval, max(0, deadline-monotonic())))
 
+    def get_dps150_protection(self) -> Future[DPS150Protection]:
+        def run(d):
+            if not isinstance(d, FnirsiDPS150Driver):
+                raise ControlRejected("Binary protection controls require DPS-150.")
+            raw = d.read_thresholds()
+            return _Result(value=DPS150Protection.from_snapshot(raw), state=d.device_state(raw))
+        return self._submit("Get DPS-150 protection", run)
+
+    def set_dps150_protection(self, desired: DPS150Protection, *, expected: DPS150Protection) -> Future[DPS150Protection]:
+        def run(d):
+            if not isinstance(d, FnirsiDPS150Driver):
+                raise ControlRejected("Binary protection controls require DPS-150.")
+            raw = d.set_thresholds(desired, expected=expected)
+            return _Result(value=DPS150Protection.from_snapshot(raw), state=d.device_state(raw))
+        return self._submit("Set DPS-150 protection", run, parameters={
+            "desired": asdict(desired), "expected": asdict(expected)})
+
     def read_error(self) -> Future[ScpiError]:
         def run(d):
+            if isinstance(d, FnirsiDPS150Driver):
+                raise ControlRejected("DPS-150 has no SCPI error queue.")
             entry = d.read_error()
             self._log("instrument_error_read", code=entry.code, message=entry.message)
             return _Result(value=entry, refresh_now=True)
@@ -1080,7 +1267,9 @@ class DeviceSession:
                     if (self._protect and self.snapshot.protection.trip_reason and
                             request.name in ("Output ON", "Range", "Save slot", "Recall slots", "Refresh configurations")):
                         raise ControlRejected("TRIPPED: reset protection first.")
-                    prior_trip = self.snapshot.protection.trip_reason if self._protect else None
+                    if self._binary_trip_blocks(request.name):
+                        raise ControlRejected("TRIPPED: reset protection first.")
+                    prior_trip = self.snapshot.protection.trip_reason if (self._protect or self._binary_protect) else None
                     result = request.run(driver)
                     if result.state is not None:
                         original = result.state
@@ -1094,7 +1283,7 @@ class DeviceSession:
                             result.value = result.state
                         if self._protect and request.name in ("Recall slots", "Refresh configurations"):
                             self._read_protection(driver)
-                        if (self._protect and self.snapshot.protection.trip_reason and
+                        if ((self._protect or self._binary_protect) and self.snapshot.protection.trip_reason and
                                 (request.name == "Output ON" or (request.name == "Setpoints" and not prior_trip))):
                             raise ControlRejected(f"TRIPPED: {self.snapshot.protection.trip_reason}; output stopped.")
                 except ControlRejected as exc:
@@ -1102,6 +1291,13 @@ class DeviceSession:
                     # controls again. If refresh fails, transition to a fatal error.
                     try:
                         previous = self.snapshot.state
+                        # A binary preflight may have just observed a fault
+                        # which disappears on the next poll. Latch that real
+                        # sample first instead of losing the evidence.
+                        if self._binary_protect and driver.last_snapshot is not None:
+                            observed = driver.device_state(driver.last_snapshot)
+                            if observed.faults:
+                                self._observe(driver, observed)
                         state = self._observe(driver, driver.read_state())
                         if self._protect and previous is not None and (
                                 state.output_enabled != previous.output_enabled or
@@ -1119,7 +1315,8 @@ class DeviceSession:
                     self._finish_request(request, self._state_result(state), exc,
                                          duration_ms=(monotonic()-started)*1000,
                                          queue_ms=(started-request.submitted_at)*1000,
-                                         scpi_queries=driver.query_count-q0, scpi_writes=driver.write_count-w0)
+                                         **{("binary_queries" if isinstance(driver, FnirsiDPS150Driver) else "scpi_queries"): driver.query_count-q0,
+                                            ("binary_writes" if isinstance(driver, FnirsiDPS150Driver) else "scpi_writes"): driver.write_count-w0})
                     next_full = monotonic() + FULL_POLL_SECONDS
                 except Exception as exc:
                     self._fatal_request(request, exc)
@@ -1129,7 +1326,8 @@ class DeviceSession:
                     self._finish_request(request, result, None,
                                          duration_ms=(monotonic()-started)*1000,
                                          queue_ms=(started-request.submitted_at)*1000,
-                                         scpi_queries=driver.query_count-q0, scpi_writes=driver.write_count-w0)
+                                         **{("binary_queries" if isinstance(driver, FnirsiDPS150Driver) else "scpi_queries"): driver.query_count-q0,
+                                            ("binary_writes" if isinstance(driver, FnirsiDPS150Driver) else "scpi_writes"): driver.write_count-w0})
                     if result.verify_after == "status":
                         next_full = monotonic() + FULL_POLL_SECONDS
                     if (result.partial and result.await_measurements) or result.refresh_now:
@@ -1143,7 +1341,9 @@ class DeviceSession:
     def _fatal_request(self, request: _Request, exc: Exception) -> None:
         # Block new work before notifying the failing Future.
         with self._condition:
-            if self._protect and self._snapshot.protection.trip_reason is None:
+            if self._binary_protect:
+                self._latch_binary_failure(self._dps150_driver)
+            elif self._protect and self._snapshot.protection.trip_reason is None:
                 self._failure_event = self.recording.add_event(datetime.now(timezone.utc).timestamp(),
                                                                "COMMUNICATION / VERIFICATION FAILURE")
             self._stop = True
@@ -1154,6 +1354,64 @@ class DeviceSession:
                       outcome="failed", error=str(exc))
         request.future.set_exception(exc)
 
+    def _run_dps150(self, transport) -> None:
+        """Binary-only startup and shared worker; no SCPI or destructive memory scan.
+
+        Reuse the actual snapshot acquired at identification. A healthy
+        instrument is not altered on connect or disconnect; an existing
+        latched trip or an observed fault is supervised immediately.
+        """
+        driver = self._dps150_driver = FnirsiDPS150Driver(transport, allow_control=True)
+        failed = False
+        try:
+            identity = driver.connect()
+            # Restore the confirmed PC policy before the first observation,
+            # retaining any existing trip latch for this session.
+            if self._dps150_cc_lookup is not None:
+                policy = self._dps150_cc_lookup(identity, self.settings.port)
+                self._update_protection(cc_enabled=policy.enabled, cc_timeout_ms=policy.timeout_ms)
+            alias = self._name_lookup(identity, self.settings.port) if self._name_lookup else None
+            self._publish(identity=identity, profile=driver.profile, alias=normalize_name(alias))
+            with self._condition:
+                if self._stop:
+                    return
+            self._publish(operation="Read initial state")
+            initial = driver.device_state(driver.last_snapshot)
+            self._log_state(initial, full_state_timestamp=initial.timestamp_utc, event="initial_observation")
+            state = self._observe(driver, initial)
+            with self._condition:
+                if self._stop:
+                    return
+                self._publish(status=SessionStatus.READY, state=state, memory=(),
+                              samples=self.snapshot.samples+1, operation=None, progress=None,
+                              verification_pending=False, full_state_timestamp=state.timestamp_utc)
+            self._process(driver)
+        except Exception as exc:
+            failed = True
+            if driver.identity is not None:
+                self._latch_binary_failure(driver)
+                # Never retry an ambiguous write, including a failed OFF.
+                # On poll failure try one best-effort shutdown. The flag from
+                # a fresh full snapshot, not the attempted command, confirms OFF.
+                if not driver.failure_off_attempted:
+                    try:
+                        driver.set_output(False)
+                    except Exception:
+                        pass
+                self._confirm_binary_off(driver.last_off_verified)
+                self._log("binary_failure_shutdown", output_off_verified=driver.last_off_verified)
+                detail = ("OUTPUT OFF flag verified; residual voltage may remain."
+                          if driver.last_off_verified else "OUTPUT OFF not verified; check front panel.")
+                raise CommandVerificationError(f"{exc} {detail}") from exc
+            raise
+        finally:
+            try:
+                driver.close()
+            except Exception:
+                self._log("binary_disconnect_error", output_off_verified=False)
+                if not failed:
+                    raise
+
     def _worker(self) -> None:
         error = None
         try:
@@ -1161,6 +1419,9 @@ class DeviceSession:
             with self._condition:
                 if self._stop:
                     return
+            if isinstance(self.settings, DPS150Settings):
+                self._run_dps150(transport)
+                return
             discovery = (open_ethernet_identified_device(transport, self._registry)
                          if isinstance(self.settings, NetworkSessionSettings)
                          else open_identified_device(transport, self._registry))
@@ -1249,10 +1510,12 @@ class DeviceManager:
     def __init__(self, *, registry: DeviceRegistry | None = None,
                  transport_factory: Callable[[SerialSettings], Transport] = SerialTransport,
                  ethernet_transport_factory: Callable[[EthernetSettings], Transport] = EthernetTransport,
+                 dps150_transport_factory: Callable[[DPS150Settings], DPS150Transport] = DPS150Transport,
                  poll_interval: float = 1.0, poll_mode: PollingMode = PollingMode.SLOW):
         self._registry = registry or DeviceRegistry()
         self._transport_factory = transport_factory
         self._ethernet_transport_factory = ethernet_transport_factory
+        self._dps150_transport_factory = dps150_transport_factory
         self._poll_mode = PollingMode(poll_mode)
         self._interval = validate_poll_interval(poll_interval, self._poll_mode)
         self._lock = RLock()
@@ -1283,14 +1546,16 @@ class DeviceManager:
     def poll_mode(self) -> PollingMode:
         return self._poll_mode
 
-    def connect(self, settings: SerialSettings | EthernetSettings, *, allow_remote: bool = False,
+    def connect(self, settings: SerialSettings | EthernetSettings | DPS150Settings, *, allow_remote: bool = False,
                 display: bool = True, refresh_on_connect: bool = False,
                 poll_interval: float | None = None,
                 poll_mode: PollingMode | None = None, protect: bool = False,
                 name_lookup: Callable[[DeviceIdentity, str], str | None] | None = None,
                 unr_lookup: Callable[[DeviceIdentity, str], UNRPolicy] | None = None,
+                dps150_cc_lookup: Callable[[DeviceIdentity, str], DPS150CCPolicy] | None = None,
                 allow_experimental: bool = False,  # compatibility; supported N5700 enabled normally
-                ethernet_transport_factory: Callable[[EthernetSettings], Transport] | None = None) -> DeviceSession:
+                ethernet_transport_factory: Callable[[EthernetSettings], Transport] | None = None,
+                dps150_transport_factory: Callable[[DPS150Settings], DPS150Transport] | None = None) -> DeviceSession:
         if allow_remote is not True:
             raise ControlRejected("Connection requires permission to switch REMOTE/LOCAL mode.")
         if isinstance(settings, EthernetSettings):
@@ -1301,6 +1566,20 @@ class DeviceManager:
             factory = ethernet_transport_factory or self._ethernet_transport_factory
             transport_factory = lambda wrapped: factory(wrapped.network)
             display = refresh_on_connect = False
+        elif isinstance(settings, DPS150Settings):
+            port = canonical_port(settings.port)
+            session_settings = replace(settings, port=port)
+            transport_factory = dps150_transport_factory or self._dps150_transport_factory
+            # Binary software supervision is automatic, independent of the
+            # SCPI _protect flag. Each poll always reads one full snapshot.
+            display = refresh_on_connect = protect = False
+            poll_mode = PollingMode.SLOW
+            # Retain the established default of at least 500 ms. An explicit
+            # USB setting may request a faster full-snapshot interval.
+            poll_interval = (max(0.5, self._interval) if poll_interval is None
+                             else validate_poll_interval(poll_interval, PollingMode.SLOW))
+            if poll_interval > 10:
+                raise ValueError("USB polling delay must be 100–10000 ms.")
         else:
             port = canonical_port(settings.port)
             session_settings = replace(settings, port=port)
@@ -1317,8 +1596,11 @@ class DeviceManager:
                                     transport_factory, poll_interval=interval, poll_mode=mode,
                                     display=display, refresh_on_connect=refresh_on_connect,
                                     activity_log=self.activity_log, protect=protect,
-                                    previous_protection=previous.snapshot.protection if previous is not None else None,
-                                    name_lookup=name_lookup, unr_lookup=unr_lookup)
+                                    previous_protection=(previous.snapshot.protection if previous is not None and
+                                        (previous.snapshot.interface == ConnectionInterface.USB) ==
+                                        isinstance(session_settings, DPS150Settings) else None),
+                                    name_lookup=name_lookup, unr_lookup=unr_lookup,
+                                    dps150_cc_lookup=dps150_cc_lookup)
             self._sessions[port] = session
             session._start()
             return session

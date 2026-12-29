@@ -17,6 +17,8 @@ from power_supply_control.gui.demo_e3648 import DEMO_DUAL_PORT
 from power_supply_control.multichannel_demo_session import DemoMultiDeviceManager
 from power_supply_control.gui.demo_n5700 import DemoN5700Transport
 from power_supply_control.transport.ethernet_transport import EthernetSettings
+from power_supply_control.transport.dps150_transport import DPS150Settings, DPS150Transport
+from power_supply_control.transport.dps150_simulator import DPS150SimulatedSerial
 from power_supply_control.gui.theme import apply_theme
 from power_supply_control.gui.window import MainWindow
 from power_supply_control.sessions import DeviceManager, SessionStatus
@@ -48,7 +50,13 @@ def smoke_test(app):
             lan = manager.connect(EthernetSettings("192.0.2.1"), allow_remote=True,
                                   protect=True, display=False,
                                   ethernet_transport_factory=DemoN5700Transport)
-            deadline = monotonic() + 15
+            # Explicitly inject the byte-level simulator. Never open COM29
+            # in the frozen smoke test, even if a physical port exists.
+            usb = manager.connect(DPS150Settings("COM29", open_settle_s=0, session_settle_s=0),
+                                  allow_remote=True, display=False, poll_interval=.1,
+                                  dps150_transport_factory=lambda config: DPS150Transport(
+                                      config, serial_factory=DPS150SimulatedSerial))
+            deadline = monotonic() + 20
             result = 1
             timer = QTimer(window)
             sequence = None
@@ -77,8 +85,10 @@ def smoke_test(app):
                         if len(window._sequence_archives) != 1:
                             raise RuntimeError("Packaged sequence recording missing.")
                         recording = window._sequence_archives[0]
-                        if len(recording.series) != 4 or not recording.count:
-                            raise RuntimeError("Packaged sequence did not record all channels.")
+                        if (len(recording.series) != 5 or not all(series.view.count for series in recording.series)
+                                or not any(series.model == "DPS-150" and series.port == "COM29"
+                                           for series in recording.series)):
+                            raise RuntimeError("Packaged sequence did not record all five channels, including USB.")
                         export_sequence_csv(recording, sequence_path)
                         reopened = load_offline_csv(sequence_path).archive
                         if (reopened.run_id != recording.run_id or reopened.count != recording.count
@@ -92,6 +102,16 @@ def smoke_test(app):
                     return
                 snapshot = session.snapshot
                 network = lan.snapshot
+                binary = usb.snapshot
+                usb_ready = (binary.status == SessionStatus.READY and binary.samples >= 2
+                             and binary.dps150 is not None and binary.state is not None
+                             and not binary.state.output_enabled
+                             and binary.profile.capabilities.binary_thresholds
+                             and binary.profile.capabilities.binary_presets
+                             and len(binary.configurations) == 6
+                             and binary.protection.cc_enabled
+                             and binary.protection.cc_timeout_ms == 50
+                             and not binary.verification_pending and binary.operation is None)
                 channels = dual.channel_views
                 dual_ready = (dual.snapshot.status == SessionStatus.READY
                               and len(channels) == 2
@@ -109,8 +129,8 @@ def smoke_test(app):
                         and not snapshot.verification_pending and snapshot.operation is None
                         and network.status == SessionStatus.READY and network.samples >= 2
                         and not network.verification_pending and network.operation is None
-                        and dual_ready
-                        and len(window._device_ports) == 3
+                        and dual_ready and usb_ready
+                        and len(window._device_ports) == 4
                         and {(DEMO_DUAL_PORT, None, True),
                              (DEMO_DUAL_PORT, "1", False),
                              (DEMO_DUAL_PORT, "2", False)} <= rows
@@ -134,11 +154,14 @@ def smoke_test(app):
                                 or session.snapshot.state.output_enabled):
                             raise RuntimeError("Packaged output profile round trip failed.")
                         dialog.close()
-                        # Exercise the new coordinator and shared CSV in the
-                        # frozen app, on exactly the three simulated sessions.
+                        # Exercise all four physical sessions (five channels)
+                        # together, including the isolated USB binary path.
                         window.open_sequencing()
                         sequence = window._sequence_dialog
                         sequence.example.click()
+                        if sequence.plan is None or set(sequence.plan.instruments) != {
+                                session.session_id, dual.session_id, lan.session_id, usb.session_id}:
+                            raise RuntimeError("Packaged scenario omitted a simulated instrument.")
                         sequence.record.setChecked(True)
                         sequence.confirm.setChecked(True)
                         if not sequence.run.isEnabled():
@@ -154,6 +177,7 @@ def smoke_test(app):
                         return
                 elif (snapshot.status == SessionStatus.ERROR or network.status == SessionStatus.ERROR
                       or dual.snapshot.status == SessionStatus.ERROR
+                      or binary.status == SessionStatus.ERROR
                       or manager.activity_log.status.phase == "error"
                       or monotonic() >= deadline):
                     finish(1)

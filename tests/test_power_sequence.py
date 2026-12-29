@@ -628,11 +628,16 @@ class VersionTests(unittest.TestCase):
             builder["windows_version_resource"](resource,"test","20261226")
             text=resource.read_text(encoding="utf-8")
             self.assertIn(__version__,text)
-            self.assertIn("filevers=(1, 4, 0, 0)",text)
-            self.assertEqual(__version__,"1.4.0")
-            self.assertIn("flags=0x0",text)
-            self.assertIn("ProductVersion', '1.4.0'",text)
+            version_tuple=(*map(int,__version__.split("-")[0].split(".")),0)
+            self.assertIn(f"filevers={version_tuple!r}",text)
+            self.assertIn("flags=0x2" if "-" in __version__ else "flags=0x0",text)
+            self.assertIn(f"ProductVersion', '{__version__}'",text)
             write_resource=builder["windows_version_resource"]
+            write_resource.__globals__["VERSION"]="1.4.0"
+            write_resource(resource,"test","20261226")
+            release=resource.read_text(encoding="utf-8")
+            self.assertIn("flags=0x0",release)
+            self.assertIn("filevers=(1, 4, 0, 0)",release)
             write_resource.__globals__["VERSION"]="1.4.0-dev.11"
             write_resource(resource,"test","20261226")
             prerelease=resource.read_text(encoding="utf-8")

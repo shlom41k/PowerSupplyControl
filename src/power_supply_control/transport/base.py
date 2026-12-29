@@ -8,6 +8,7 @@ class ConnectionInterface(StrEnum):
     RS232 = "RS-232"
     ETHERNET = "Ethernet"
     UART = "UART"
+    USB = "USB"
 
 
 class TransportError(Exception):

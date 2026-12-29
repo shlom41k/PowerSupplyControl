@@ -48,7 +48,7 @@ def marker_caption(event: RecordingEvent) -> str | None:
         "INHIBIT": "INHIBIT",
     }
     matches = {code for key, code in codes.items() if key in reason}
-    if not matches and reason in ("OVP", "OCP", "CC", "OTP", "UNR"):
+    if not matches and reason in ("OVP", "OCP", "CC", "OPP", "OTP", "LVP", "REP", "UNR"):
         return reason
     return next(iter(matches)) if len(matches) == 1 else "FAULT"
 

@@ -46,8 +46,8 @@ build_windows:
       & $py build.py
       if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-      # Run the actual frozen GUI against single-channel, dual-channel and Ethernet simulators,
-      # including output profile save/load and an isolated multi-instrument sequence CSV round trip.
+      # Run the actual frozen GUI against RS-232 single/dual-channel, Ethernet and DPS-150 USB simulators,
+      # including output profile save/load and an isolated five-channel sequence CSV round trip.
       # No physical COM ports or TCP sockets are opened.
       $env:QT_QPA_PLATFORM = 'offscreen'
       $exe = (Resolve-Path 'dist\PowerSupplyControl.exe').Path

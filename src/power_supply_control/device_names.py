@@ -46,7 +46,9 @@ def instrument_key(identity: DeviceIdentity, endpoint: str,
     case/whitespace; endpoint is already canonicalized by the DeviceManager.
     """
     if interface is None:
-        interface = ConnectionInterface.ETHERNET if endpoint.startswith("TCP://") else ConnectionInterface.RS232
+        interface = (ConnectionInterface.ETHERNET if endpoint.startswith("TCP://") else
+                     ConnectionInterface.USB if identity.manufacturer.casefold() == "fnirsi" and identity.model == "DPS-150"
+                     else ConnectionInterface.RS232)
     prefix = [_manufacturer_key(identity.manufacturer), identity.model.strip().upper()]
     if usable_serial(identity):
         parts = ["serial", *prefix, identity.serial_number.strip().casefold()]
@@ -101,3 +103,46 @@ class DeviceNames:
     def serialize(self) -> str:
         with self._lock:
             return json.dumps(self._names, ensure_ascii=False, sort_keys=True)
+
+
+class PresetNames:
+    """PC-only names for DPS-150 memory groups, keyed by instrument + slot."""
+    def __init__(self, serialized=""):
+        self._names = {}
+        if serialized:
+            try:
+                records = json.loads(serialized)
+                if isinstance(records, dict):
+                    for key, value in records.items():
+                        try:
+                            base, slot = json.loads(key)
+                            if not isinstance(base, str) or type(slot) is not int or not 1 <= slot <= 6:
+                                continue
+                            name = normalize_name(value)
+                            if name is not None:
+                                self._names[key] = name
+                        except (ValueError, TypeError):
+                            continue
+            except (ValueError, TypeError):
+                pass
+
+    @staticmethod
+    def _key(identity, endpoint, slot):
+        if type(slot) is not int or not 1 <= slot <= 6:
+            raise ValueError("Select M1–M6.")
+        return json.dumps([instrument_key(identity, endpoint), slot], ensure_ascii=False, separators=(",", ":"))
+
+    def get(self, identity, endpoint, slot):
+        return self._names.get(self._key(identity, endpoint, slot))
+
+    def set(self, identity, endpoint, slot, value):
+        key = self._key(identity, endpoint, slot)
+        name = normalize_name(value)
+        if name is None:
+            self._names.pop(key, None)
+        else:
+            self._names[key] = name
+        return name
+
+    def serialize(self):
+        return json.dumps(self._names, ensure_ascii=False, sort_keys=True)

@@ -274,34 +274,43 @@ class SequenceEditorGuiTests(unittest.TestCase):
 
     def test_normal_mode_requires_confirmation_and_runs_mixed_sessions(self):
         # Use the exact manager class selected in the normal application,
-        # but substitute both transports so Windows CI never touches hardware.
+        # but substitute all transports so Windows CI never touches hardware.
         from src.power_supply_control.sessions import DeviceManager, SessionStatus
         from src.power_supply_control.gui.demo import DemoTransport
         from src.power_supply_control.gui.demo_n5700 import DemoN5700Transport
         from src.power_supply_control.transport.serial_transport import SerialSettings
         from src.power_supply_control.transport.ethernet_transport import EthernetSettings
+        from src.power_supply_control.transport.dps150_transport import DPS150Settings, DPS150Transport
+        from src.power_supply_control.transport.dps150_simulator import DPS150SimulatedSerial
         from src.power_supply_control.gui.power_sequencing import PowerSequencingDialog
         from src.power_supply_control.sequencing import Action, Phase, Target
         from src.power_supply_control.sequencing.editor import DraftRow
         manager=DeviceManager(transport_factory=DemoTransport,
-                              ethernet_transport_factory=DemoN5700Transport, poll_interval=.1)
+                              ethernet_transport_factory=DemoN5700Transport,
+                              dps150_transport_factory=lambda settings: DPS150Transport(
+                                  settings, serial_factory=DPS150SimulatedSerial), poll_interval=.1)
         real=PowerSequencingDialog(self.window,manager,demo=False)
         wrong=PowerSequencingDialog(self.window,manager,demo=True)
         try:
             a=manager.connect(SerialSettings("COM35"),allow_remote=True,display=False,protect=True)
             b=manager.connect(EthernetSettings("192.0.2.1"),allow_remote=True,protect=True)
-            sessions=(a,b)
+            u=manager.connect(DPS150Settings("COM29",response_timeout=.2,
+                    open_settle_s=0,session_settle_s=0),allow_remote=True,poll_interval=.1)
+            sessions=(a,b,u)
             self.wait(lambda:all(s.snapshot.status==SessionStatus.READY
                                  and not s.snapshot.verification_pending for s in sessions))
             real.show_for()
             self.assertTrue(real.confirm.isVisible())
             self.assertFalse(real.example.isVisible())
-            ta,tb=Target(a.session_id),Target(b.session_id)
+            ta,tb,tu=Target(a.session_id),Target(b.session_id),Target(u.session_id)
             rows=(DraftRow(Action.SET_VI,ta,voltage_v=1,current_limit_a=.1,delay_s=0),
                   DraftRow(Action.SET_VI,tb,voltage_v=2,current_limit_a=.1,delay_s=0),
+                  DraftRow(Action.SET_VI,tu,voltage_v=1,current_limit_a=.1,delay_s=0),
                   DraftRow(Action.OUTPUT_ON,ta,delay_s=.1),
                   DraftRow(Action.OUTPUT_ON,tb,delay_s=.1),
+                  DraftRow(Action.OUTPUT_ON,tu,delay_s=.1),
                   DraftRow(Action.WAIT_USER),
+                  DraftRow(Action.OUTPUT_OFF,tu,delay_s=.05),
                   DraftRow(Action.OUTPUT_OFF,tb,delay_s=.05),
                   DraftRow(Action.OUTPUT_OFF,ta,delay_s=.05))
             real.set_rows(rows)

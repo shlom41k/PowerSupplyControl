@@ -21,7 +21,7 @@ class RecalledSlot:
 
 @dataclass(frozen=True, slots=True)
 class ConfigurationObservation:
-    """Last observed setpoints, not a query of the slot's current stored contents."""
+    """Last observed slot setpoints: SCPI Save/Recall or direct binary snapshot."""
     number: int
     voltage: float
     current: float

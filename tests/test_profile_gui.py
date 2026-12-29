@@ -74,6 +74,31 @@ class OutputProfilesGuiTests(unittest.TestCase):
         self.dialog.confirm.setChecked(True)
         self.assertTrue(self.dialog.run.isEnabled())
 
+    def test_dps150_usb_profiles_and_saved_polling_settings(self):
+        from src.power_supply_control.transport.dps150_transport import DPS150Settings, DPS150Transport
+        from src.power_supply_control.transport.dps150_simulator import DPS150SimulatedSerial
+        from src.power_supply_control.sessions import SessionStatus
+        from src.power_supply_control.sequencing import Phase
+
+        w = self.window
+        w._save_dps150_settings("COM29", DPS150Settings("COM29", response_timeout=1.5), .2)
+        w._dps150_settings_by_port.clear()
+        settings, delay = w._dps150_settings_for("COM29")
+        self.assertEqual((settings.response_timeout, delay), (1.5, .2))
+        self.assertEqual(w._dps150_settings_for("COM30")[1], .5)
+        usb = self.manager.connect(settings, poll_interval=delay, allow_remote=True,
+            dps150_transport_factory=lambda config: DPS150Transport(config, serial_factory=DPS150SimulatedSerial))
+        self.wait(lambda: usb.snapshot.status == SessionStatus.READY)
+        self.dialog.show_for(usb)
+        self.assertEqual(set(self.dialog._fields), {None})
+        self.assertEqual(self.dialog.custom.specs[0][1], "FIXED")
+        self.configure(duration=.1)
+        self.dialog.run.click()
+        self.wait(lambda: self.dialog.last_result is not None, timeout=10)
+        self.assertEqual(self.dialog.last_result.phase, Phase.COMPLETED, self.dialog.detail.text())
+        self.assertTrue(self.dialog.last_result.off_verified)
+        self.assertFalse(usb.snapshot.state.output_enabled)
+
     def test_run_completed_and_progress(self):
         from src.power_supply_control.sequencing import Phase
         self.configure()

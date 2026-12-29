@@ -44,6 +44,10 @@ class DeviceCapabilities:
     ovp: bool
     ocp: bool
     cc_timeout: bool
+    # Dedicated five-threshold binary path, not the SCPI OVP/OCP interface.
+    binary_thresholds: bool = False
+    # Binary memory writes/recall validated on V1.2 / DF V1.0.
+    binary_presets: bool = False
 
     @property
     def has_memory(self) -> bool:

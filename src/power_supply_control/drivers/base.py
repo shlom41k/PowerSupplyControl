@@ -33,7 +33,7 @@ class MemorySlotInfo:
     number: int
     name_supported: bool
     name: str | None = None
-    # Neither family provides a non-destructive query of a slot's stored setpoints.
+    # SCPI families use recall observations; binary DPS-150 supplies direct readback.
 
 
 @dataclass(frozen=True, slots=True)

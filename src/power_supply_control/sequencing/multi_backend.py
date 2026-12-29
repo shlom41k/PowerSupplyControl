@@ -55,7 +55,10 @@ class MultiSessionBackend:
             # coordinators cannot deadlock or acquire overlapping ownership.
             for key in sorted(plan.instruments):
                 session = self._sessions[key]
-                token = session.reserve_profile()
+                profile = session.snapshot.profile
+                token = (session.reserve_profile(allow_binary=True)
+                         if profile is not None and profile.family == "FNIRSI_DPS150"
+                         else session.reserve_profile())
                 try:
                     leases[key] = _SessionLease(session, token, record=self.record)
                 except BaseException:

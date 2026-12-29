@@ -1,0 +1,120 @@
+{
+  "format": "PowerSupplyControl.power-sequence",
+  "version": 1,
+  "cycles": 1,
+  "continuous": false,
+  "sources": [
+    {
+      "id": "S1",
+      "name": "Main board",
+      "channels": [
+        null
+      ]
+    },
+    {
+      "id": "S2",
+      "name": "Auxiliary",
+      "channels": [
+        null
+      ]
+    }
+  ],
+  "steps": [
+    {
+      "action": "SET V/I",
+      "target": {
+        "source": "S1",
+        "channel": null
+      },
+      "delay_s": 0.0,
+      "voltage_v": 1.0,
+      "current_limit_a": 0.1,
+      "timeout_s": null
+    },
+    {
+      "action": "SET V/I",
+      "target": {
+        "source": "S2",
+        "channel": null
+      },
+      "delay_s": 0.0,
+      "voltage_v": 2.0,
+      "current_limit_a": 0.1,
+      "timeout_s": null
+    },
+    {
+      "action": "OUTPUT ON",
+      "target": {
+        "source": "S1",
+        "channel": null
+      },
+      "delay_s": 0.5,
+      "voltage_v": null,
+      "current_limit_a": null,
+      "timeout_s": null
+    },
+    {
+      "action": "WAIT CV",
+      "target": {
+        "source": "S1",
+        "channel": null
+      },
+      "delay_s": 0.0,
+      "voltage_v": null,
+      "current_limit_a": null,
+      "timeout_s": 2.0
+    },
+    {
+      "action": "OUTPUT ON",
+      "target": {
+        "source": "S2",
+        "channel": null
+      },
+      "delay_s": 0.5,
+      "voltage_v": null,
+      "current_limit_a": null,
+      "timeout_s": null
+    },
+    {
+      "action": "WAIT CV",
+      "target": {
+        "source": "S2",
+        "channel": null
+      },
+      "delay_s": 0.0,
+      "voltage_v": null,
+      "current_limit_a": null,
+      "timeout_s": 2.0
+    },
+    {
+      "action": "WAIT USER",
+      "target": null,
+      "delay_s": 0.0,
+      "voltage_v": null,
+      "current_limit_a": null,
+      "timeout_s": null
+    },
+    {
+      "action": "OUTPUT OFF",
+      "target": {
+        "source": "S2",
+        "channel": null
+      },
+      "delay_s": 0.5,
+      "voltage_v": null,
+      "current_limit_a": null,
+      "timeout_s": null
+    },
+    {
+      "action": "OUTPUT OFF",
+      "target": {
+        "source": "S1",
+        "channel": null
+      },
+      "delay_s": 0.0,
+      "voltage_v": null,
+      "current_limit_a": null,
+      "timeout_s": null
+    }
+  ]
+}

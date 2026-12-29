@@ -14,6 +14,7 @@ ALIAS_ROLE = Qt.ItemDataRole.UserRole + 3
 CHANNEL_ID_ROLE = Qt.ItemDataRole.UserRole + 4
 CHANNEL_DATA_ROLE = Qt.ItemDataRole.UserRole + 5
 GROUP_HEADER_ROLE = Qt.ItemDataRole.UserRole + 6
+INTERFACE_ROLE = Qt.ItemDataRole.UserRole + 7
 CONFIG_ROLE = Qt.ItemDataRole.UserRole + 1
 STATUS_COLORS = {"on": GREEN, "off": OFF_RED, "busy": BUSY_ORANGE, "unknown": UNKNOWN_GRAY}
 
@@ -86,7 +87,8 @@ class DeviceCardDelegate(QStyledItemDelegate):
         title = alias or model
         ethernet = port.startswith("TCP://")
         endpoint = port.removeprefix("TCP://")
-        subtitle = f"{model} · {endpoint}" if alias else endpoint if ethernet else f"{endpoint} · RS-232"
+        interface = index.data(INTERFACE_ROLE) or "RS-232"
+        subtitle = f"{model} · {endpoint}" if alias else endpoint if ethernet else f"{endpoint} · {interface}"
         selected = bool(option.state & QStyle.StateFlag.State_Selected)
         hover = bool(option.state & QStyle.StateFlag.State_MouseOver)
         painter.save()

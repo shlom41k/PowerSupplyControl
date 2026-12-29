@@ -72,6 +72,49 @@ class UNRPolicies:
 
 
 @dataclass(frozen=True, slots=True)
+class DPS150CCPolicy:
+    """PC-side sampled CC supervision, independent of instrument protections."""
+    enabled: bool = True
+    timeout_ms: int = 50
+
+    def __post_init__(self):
+        if type(self.enabled) is not bool:
+            raise ControlRejected("CC enable must be Boolean.")
+        validate_timeout(self.timeout_ms)
+
+
+class DPS150CCPolicies:
+    """Thread-safe confirmed policies; follow serial ID or USB endpoint."""
+    def __init__(self, serialized=""):
+        self._lock = RLock()
+        self._policies = {}
+        try:
+            records = json.loads(serialized) if serialized else {}
+            if isinstance(records, dict):
+                for key, value in records.items():
+                    try:
+                        self._policies[key] = DPS150CCPolicy(**value)
+                    except (TypeError, ValueError, ControlRejected):
+                        pass
+        except (TypeError, ValueError):
+            pass
+
+    def get(self, identity, endpoint):
+        with self._lock:
+            return self._policies.get(instrument_key(identity, endpoint), DPS150CCPolicy())
+
+    def set(self, identity, endpoint, policy):
+        if not isinstance(policy, DPS150CCPolicy):
+            raise TypeError("Expected DPS150CCPolicy.")
+        with self._lock:
+            self._policies[instrument_key(identity, endpoint)] = policy
+
+    def serialize(self):
+        with self._lock:
+            return json.dumps({k: asdict(v) for k, v in self._policies.items()}, sort_keys=True)
+
+
+@dataclass(frozen=True, slots=True)
 class ProtectionStatus:
     hardware: HardwareProtection | None = None
     auto_thresholds: bool = True

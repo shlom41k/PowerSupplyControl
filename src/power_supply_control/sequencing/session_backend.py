@@ -16,6 +16,8 @@ from .custom import validate_transitions
 from ..drivers.base import RegulationMode
 from ..registry import OutputControlScope
 from ..sessions import SessionStatus
+from ..drivers.fnirsi_dps150 import FnirsiDPS150Driver
+from ..transport.dps150_protocol import DPS150Protection
 
 
 def cycle_plan(session, values, *, on_s, off_s, repeats):
@@ -46,7 +48,7 @@ class SessionBackend:
         except ValueError as exc:
             raise Rejected(str(exc)) from exc
         try:
-            token = session.reserve_profile()
+            token = session.reserve_profile(allow_binary=True) if session.snapshot.profile.family == "FNIRSI_DPS150" else session.reserve_profile()
         except Exception as exc:
             raise Rejected(str(exc)) from exc
         lease = _SessionLease(session, token, record=self.record)
@@ -67,6 +69,8 @@ class _SessionLease:
         self.record = record
         self.views = {v.channel_id: v for v in session.channel_views} or {None: session}
         self.group_view = next(iter(self.views.values()))
+        self.binary = session.snapshot.profile.family == "FNIRSI_DPS150"
+        self.binary_thresholds = None
         self.expected = {}
         self.requested = {}
         self.policy = {}
@@ -105,6 +109,19 @@ class _SessionLease:
                 age = (datetime.now(timezone.utc)-s.state.timestamp_utc).total_seconds()
                 if age > self._age_limit() or age < -2:
                     raise SequenceFault(f"{name}: stale measurement/state.")
+            if self.binary:
+                raw = s.dps150
+                if (raw is None or raw.received_utc != s.state.timestamp_utc
+                        or not s.profile.capabilities.binary_thresholds):
+                    raise SequenceFault("No complete verified DPS-150 snapshot.")
+                if self.binary_thresholds is not None:
+                    if DPS150Protection.from_snapshot(raw) != self.binary_thresholds:
+                        raise SequenceFault("DPS-150 hardware thresholds changed during profile.")
+                    if s.state.output_enabled:
+                        try:
+                            FnirsiDPS150Driver._validate_limits(raw, raw.set_v, raw.set_i)
+                        except ValueError as exc:
+                            raise SequenceFault(str(exc)) from exc
             if key in self.policy:
                 if s.protection != self.policy[key]:
                     raise SequenceFault(f"{name}: protection policy changed.")
@@ -168,6 +185,28 @@ class _SessionLease:
         profile = self.session.snapshot.profile
         if len(self.views) > 1 and profile.output_scope != OutputControlScope.INSTRUMENT:
             raise Rejected("Unsupported multi-channel output scope.")
+        if self.binary:
+            # All planned working pairs including the repeat boundary. This
+            # single queue operation validates independent-write transitions
+            # from actual working V/I, with no SCPI or output changes.
+            sequence = plan.setup + plan.steps
+            if plan.repeats is None or plan.repeats > 1:
+                sequence += plan.steps
+            pairs = tuple((step.voltage_v, step.current_limit_a) for step in sequence
+                          if step.action == Action.SET_VI)
+            raw = self._submit(lambda: self.session.validate_dps150_profile(pairs))
+            self._settle()
+            snaps = self._snapshots()
+            self._ensure_ready(snaps)
+            s = snaps[None]
+            self.binary_thresholds = DPS150Protection.from_snapshot(raw)
+            if (DPS150Protection.from_snapshot(s.dps150) != self.binary_thresholds
+                    or (s.dps150.set_v, s.dps150.set_i) != (raw.set_v, raw.set_i)):
+                raise Rejected("DPS-150 settings changed during preflight.")
+            self.policy[None] = s.protection
+            self.expected[None] = (s.state.voltage_setpoint, s.state.current_limit, s.state.output_range)
+            self.last_off = True
+            return
         # One fresh V/I/status + protection acquisition before the scenario.
         # Dual Get methods observe both channels via the same connection.
         if len(self.views) == 1:
@@ -246,10 +285,11 @@ class _SessionLease:
                 raise SequenceFault("Both outputs must be OFF before changing V/I.")
             self.last_off = False
             view = self.views[key]
-            expected_range = self.expected[key][2]
+            voltage, current, expected_range = self.expected[key]
+            guard = ({"profile_guard": (self.binary_thresholds, voltage, current)} if self.binary else {})
             result = self._submit(lambda: view.set_setpoints(
                 voltage=step.voltage_v, current=step.current_limit_a,
-                allow_live=self.expected_on, expected_output=self.expected_on, expected_range=expected_range), stop)
+                allow_live=self.expected_on, expected_output=self.expected_on, expected_range=expected_range, **guard), stop)
             if result is None:
                 return Confirmation(step.target, step.action, False, None)
             # Use driver's actual verified readback, including quantization.
@@ -275,7 +315,8 @@ class _SessionLease:
                 key = getattr(view, "channel_id", None)
                 voltage, current, output_range = self.expected[key]
                 shared = ({"expected_instrument": self.session.instrument_observation}
-                          if len(self.views) > 1 else {})
+                          if len(self.views) > 1 else
+                          {"profile_guard": (self.binary_thresholds, voltage, current)} if self.binary else {})
                 result = self._submit(lambda: view.set_output(True, confirm_output_on=True,
                     expected_voltage=voltage, expected_current=current, expected_range=output_range,
                     auto_record=False, **shared), stop)

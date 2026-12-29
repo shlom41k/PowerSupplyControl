@@ -18,12 +18,15 @@ from PySide6.QtWidgets import (
 
 from .. import __version__
 from ..drivers.base import OutputRange, RegulationMode
-from ..device_names import DeviceNames, normalize_name, usable_serial, instrument_key, MAX_NAME_LENGTH
-from ..protection import HardwareProtection, UNRPolicy, UNRPolicies
+from ..device_names import DeviceNames, PresetNames, normalize_name, usable_serial, instrument_key, MAX_NAME_LENGTH
+from ..protection import DPS150CCPolicy, DPS150CCPolicies, HardwareProtection, UNRPolicy, UNRPolicies
 from ..sessions import (DeviceManager, SessionSnapshot, SessionStatus, SessionUnavailable, PollingMode,
-                        FAST_DELAYS_MS, SLOW_DELAYS_MS, canonical_port)
+                        FAST_DELAYS_MS, SLOW_DELAYS_MS, DPS150_DELAYS_MS, canonical_port)
 from ..transport.base import ConnectionInterface
 from ..transport.ethernet_transport import EthernetSettings
+from ..transport.dps150_transport import DPS150Settings, DPS150Transport, discover_dps150_ports
+from ..transport.dps150_simulator import DPS150SimulatedSerial
+from ..transport.dps150_protocol import DPS150Protection, PROTECTION_FIELDS
 from ..ethernet_probe import identify_ethernet, identify_demo_ethernet
 from .demo_n5700 import DemoN5700Transport
 from ..transport.serial_transport import SerialSettings, list_ports
@@ -31,7 +34,7 @@ from .plot import GraphPanel, ArchiveDialog
 from .output_profiles import OutputProfilesDialog
 from .power_sequencing import PowerSequencingDialog
 from .theme import set_property, apply_theme, current_theme
-from .widgets import (CONFIG_ROLE, DEVICE_ROLE, TRIP_ROLE, ALIAS_ROLE, CHANNEL_ID_ROLE, CHANNEL_DATA_ROLE, GROUP_HEADER_ROLE, ConfigurationCombo, DeviceCardDelegate,
+from .widgets import (CONFIG_ROLE, DEVICE_ROLE, TRIP_ROLE, ALIAS_ROLE, CHANNEL_ID_ROLE, CHANNEL_DATA_ROLE, GROUP_HEADER_ROLE, INTERFACE_ROLE, ConfigurationCombo, DeviceCardDelegate,
                       ElidedLabel, MetricLabel, OutputIndicator, PowerButton, compact_button, action_icon)
 
 
@@ -198,6 +201,43 @@ class SettingsDialog(QDialog):
                               PollingMode(self.poll_mode.currentData()), self.poll_delay.currentData()/1000)
 
 
+
+class DPS150SettingsDialog(QDialog):
+    """Full binary snapshot polling; no SCPI or partial-mode options."""
+    def __init__(self, settings, poll_interval, parent):
+        super().__init__(parent)
+        self.setWindowTitle(f"USB connection settings — {settings.port}")
+        form = QFormLayout(self)
+        form.addRow(label("Settings apply to new connections only.", "muted", True))
+        form.addRow(label("Connection", "section"))
+        form.addRow("Interface", label("USB · 115200 baud · 8N1 · RTS/CTS"))
+        self.timeout = QDoubleSpinBox()
+        self.timeout.setRange(.1, 10.)
+        self.timeout.setDecimals(1)
+        self.timeout.setSuffix(" s")
+        self.timeout.setValue(settings.response_timeout)
+        self.timeout.setToolTip("Maximum wait for a full reply. A timeout ends the session; output OFF may not be verifiable.")
+        form.addRow("Response timeout", self.timeout)
+        form.addRow(label("Polling", "section"))
+        self.poll_delay = QComboBox()
+        for ms in DPS150_DELAYS_MS:
+            self.poll_delay.addItem(f"{ms} ms", ms)
+        self.poll_delay.setCurrentIndex(self.poll_delay.findData(round(poll_interval*1000)))
+        self.poll_delay.setToolTip("Delay after a complete snapshot or command. Actual period includes USB I/O. "
+                                   "Long delays reduce software protection and graph sampling responsiveness.")
+        form.addRow("Polling delay", self.poll_delay)
+        form.addRow(label("All samples include status, protection and memory. Software CC is sampled, not a hardware protection.", "muted", True))
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+        form.addRow(buttons)
+        self._settings = settings
+        self.setMinimumWidth(400)
+
+    def values(self):
+        return replace(self._settings, response_timeout=self.timeout.value()), self.poll_delay.currentData()/1000
+
+
 class ConnectionCard(QFrame):
     def __init__(self, port, cancel):
         super().__init__()
@@ -302,15 +342,20 @@ class MainWindow(QMainWindow):
     MAX_AGE_SECONDS = 10.0
     DEFAULT_WIDTH = 980
     DEFAULT_HEIGHT = 700
-    SUPPORTED_INTERFACES = frozenset({ConnectionInterface.RS232, ConnectionInterface.ETHERNET})
+    SUPPORTED_INTERFACES = frozenset({ConnectionInterface.RS232, ConnectionInterface.ETHERNET, ConnectionInterface.USB})
 
     def __init__(self, manager: DeviceManager | None = None, port_provider=list_ports,
                  *, demo=False, parent=None, theme_settings=None, log_directory=None,
-                 ethernet_probe=None, experimental_n5700=False):
+                 ethernet_probe=None, experimental_n5700=False, usb_port_provider=None):
         super().__init__(parent)
         self.manager = manager or DeviceManager()
         self.port_provider = port_provider
         self.demo = demo
+        self.usb_port_provider = usb_port_provider or (
+            (lambda: (("COM29", "Simulated DPS-150"),)) if demo else
+            (lambda: tuple((p.port, p.description) for p in discover_dps150_ports())))
+        self._usb_port_cache = ()
+        self._usb_port_error = None
         self._ethernet_probe = ethernet_probe or (identify_demo_ethernet if demo else identify_ethernet)
         self._ethernet_future = None
         self._ethernet_endpoint = None
@@ -322,9 +367,17 @@ class MainWindow(QMainWindow):
         self.device_names = DeviceNames(
             theme_settings.value(self._names_settings_key, "", type=str)
             if theme_settings is not None else "")
+        self._preset_names_settings_key = "demo_dps150_preset_names" if demo else "dps150_preset_names"
+        self.preset_names = PresetNames(
+            theme_settings.value(self._preset_names_settings_key, "", type=str)
+            if theme_settings is not None else "")
         self._unr_settings_key = "demo_unr_policies" if demo else "unr_policies"
         self.unr_policies = UNRPolicies(
             theme_settings.value(self._unr_settings_key, "", type=str)
+            if theme_settings is not None else "")
+        self._dps150_cc_settings_key = "demo_dps150_cc_policies" if demo else "dps150_cc_policies"
+        self.dps150_cc_policies = DPS150CCPolicies(
+            theme_settings.value(self._dps150_cc_settings_key, "", type=str)
             if theme_settings is not None else "")
         self.log_directory = Path(log_directory).absolute() if log_directory is not None else default_log_directory()
         self._logging_requested = (theme_settings.value("log_to_file", True, type=bool)
@@ -332,6 +385,8 @@ class MainWindow(QMainWindow):
         self._log_events_only = (theme_settings.value("events_only", True, type=bool)
                                  if theme_settings is not None else True)
         self.settings = SerialSettings("PLACEHOLDER")
+        self._dps150_settings_by_port = {}
+        self._dps150_settings_prefix = "demo_dps150_settings" if demo else "dps150_settings"
         self._serial_settings_by_port = {}
         self._serial_settings_prefix = "demo_serial_settings" if demo else "serial_settings"
         self.animate = True
@@ -346,6 +401,8 @@ class MainWindow(QMainWindow):
         self._selected_session = None
         self._draft_dirty = False
         self._protection_dirty = False
+        self._dps150_displayed = None
+        self._dps150_edit_base = None
         self._auto_threshold_preferences = {}
         self._cc_dirty = False
         self._last_trip = {}
@@ -650,6 +707,13 @@ class MainWindow(QMainWindow):
         header.addWidget(self.hello, 0, Qt.AlignmentFlag.AlignVCenter)
         header.addWidget(self.beep, 0, Qt.AlignmentFlag.AlignVCenter)
         header.addWidget(self.read_error_button, 0, Qt.AlignmentFlag.AlignVCenter)
+        # Keep the live USB readings in a separate, compact right-hand
+        # column. Only the identity/firmware column receives stretch.
+        self.dps150_readings = label("Input: —\nTemperature: —", "muted")
+        self.dps150_readings.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
+        self.dps150_readings.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Preferred)
+        self.dps150_readings.hide()
+        header.addWidget(self.dps150_readings, 0, Qt.AlignmentFlag.AlignVCenter)
         self.output_badge = OutputIndicator()
         header.addWidget(self.output_badge, 0, Qt.AlignmentFlag.AlignVCenter)
         body.addLayout(header)
@@ -725,7 +789,14 @@ class MainWindow(QMainWindow):
         mem.setContentsMargins(7, 10, 7, 10)
         mem.setSpacing(5)
         self.memory_title = label("Saved configurations", "section")
-        mem.addWidget(self.memory_title)
+        memory_header = QHBoxLayout()
+        memory_header.addWidget(self.memory_title)
+        memory_header.addStretch()
+        self.rename_memory = button("Rename", self.rename_preset)
+        self.rename_memory.setToolTip("Give the selected DPS-150 memory group a name on this PC.")
+        self.rename_memory.hide()
+        memory_header.addWidget(self.rename_memory)
+        mem.addLayout(memory_header)
         self.memory_slot = ConfigurationCombo()
         self.memory_slot.setObjectName("memorySlot")
         self.memory_slot.currentIndexChanged.connect(self._update_controls)
@@ -750,7 +821,7 @@ class MainWindow(QMainWindow):
         unloaded_row = self.unloaded_row = QHBoxLayout()
         unloaded_row.setSpacing(2)
         unloaded_row.addWidget(self.unloaded)
-        recall_warning = label("⚠", "warning")
+        self.recall_warning = recall_warning = label("⚠", "warning")
         recall_warning.setToolTip(warning)
         unloaded_row.addWidget(recall_warning)
         unloaded_row.addStretch()
@@ -779,6 +850,7 @@ class MainWindow(QMainWindow):
             self.metrics[key] = value
         body.addLayout(grid)
         self._build_protection(body)
+        self._build_dps150_protection(body)
         operation, op = card()
         self.op_label = label("", "muted")
         self.op_progress = QProgressBar()
@@ -912,6 +984,223 @@ class MainWindow(QMainWindow):
         body.addWidget(self.protection_card)
         collapsed = self.theme_settings.value("protection_collapsed", True, type=bool) if self.theme_settings is not None else True
         self._collapse_protection(collapsed)
+
+    def _build_dps150_protection(self, body):
+        """Keep the SCPI hardware/CC layout untouched; a compact binary group."""
+        self.dps150_card, layout = card()
+        layout.setContentsMargins(8, 5, 8, 5)
+        header = QHBoxLayout()
+        header.setSpacing(4)
+        self.dps150_toggle = QToolButton()
+        self.dps150_toggle.setObjectName("graphToggle")
+        self.dps150_toggle.setText("Protection")
+        self.dps150_toggle.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
+        self.dps150_toggle.clicked.connect(
+            lambda: self._collapse_dps150(not self.dps150_content.isHidden()))
+        header.addWidget(self.dps150_toggle)
+        self.dps150_summary = ElidedLabel()
+        header.addWidget(self.dps150_summary, 1)
+        self.dps150_badges = {}
+        for field in PROTECTION_FIELDS:
+            badge = QLabel()
+            badge.setObjectName("protectionBadge")
+            badge.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            badge.setToolTip("Actual threshold reported by DPS-150 (not verification of trip behavior).")
+            self.dps150_badges[field.name] = badge
+            header.addWidget(badge)
+        self.dps150_cc_badge = QLabel()
+        self.dps150_cc_badge.setObjectName("protectionBadge")
+        self.dps150_cc_badge.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.dps150_cc_badge.setToolTip("Software CC settings, not instrument hardware protection.")
+        header.addWidget(self.dps150_cc_badge)
+        self.dps150_reset = button("Reset trip", self.reset_trip)
+        self.dps150_reset.hide()
+        header.addWidget(self.dps150_reset)
+        layout.addLayout(header)
+        self.dps150_content = QWidget()
+        grid = QGridLayout(self.dps150_content)
+        grid.setContentsMargins(2, 0, 2, 0)
+        grid.setHorizontalSpacing(5)
+        grid.setVerticalSpacing(3)
+        grid.addWidget(label("Hardware protection", "section"), 0, 0, 1, 3)
+        self.dps150_edits = {}
+        for col, field in enumerate(PROTECTION_FIELDS):
+            edit = QLineEdit()
+            edit.setObjectName("dps150_" + field.name)
+            edit.setAccessibleName(field.label + ", " + field.unit)
+            edit.setMaxLength(20)
+            edit.setFixedWidth(66)
+            edit.setStyleSheet("padding: 3px 5px;")
+            edit.setToolTip(f"{field.label}: positive threshold, up to {field.maximum:g} {field.unit}. "
+                            "Editing requires OUTPUT OFF; zero/disable is not supported.")
+            edit.textEdited.connect(self._mark_dps150_dirty)
+            self.dps150_edits[field.name] = edit
+            grid.addWidget(label(f"{field.label}, {field.unit}"), 1, col)
+            grid.addWidget(edit, 2, col)
+        self.dps150_set = button("Set", self.set_dps150_protection, "primary")
+        self.dps150_get = button("Get", self.get_dps150_protection, "primary")
+        self.dps150_set.setToolTip("Write changed thresholds only, then verify each by readback. OUTPUT must be OFF.")
+        self.dps150_get.setToolTip("Read all five thresholds from one snapshot and discard any unsaved edits.")
+        for column, control in ((5, self.dps150_set), (6, self.dps150_get)):
+            control.setFixedWidth(54)
+            grid.addWidget(control, 2, column)
+        grid.setColumnStretch(7, 1)
+        separator = QFrame()
+        separator.setFrameShape(QFrame.Shape.VLine)
+        grid.addWidget(separator, 0, 8, 3, 1)
+        grid.addWidget(label("Software protection", "section"), 0, 9, 1, 2)
+        self.dps150_cc_enabled = QCheckBox("CC timeout, ms")
+        self.dps150_cc_enabled.setChecked(DPS150CCPolicy().enabled)
+        self.dps150_cc_timeout = QSpinBox()
+        self.dps150_cc_timeout.setRange(0, 600000)
+        self.dps150_cc_timeout.setValue(DPS150CCPolicy().timeout_ms)
+        self.dps150_cc_timeout.setFixedWidth(91)
+        self.dps150_cc_set = button("Set", self.set_dps150_cc_protection, "primary")
+        self.dps150_cc_set.setFixedWidth(54)
+        timing_help = ("Sampled software supervision: timing starts at the first observed CC sample. "
+                       "0 ms means trip on the first observation. With 500 ms polling, physical OFF "
+                       "may occur later than the selected timeout; hardware protection remains independent.")
+        for widget in (self.dps150_cc_enabled, self.dps150_cc_timeout, self.dps150_cc_set):
+            widget.setToolTip(timing_help)
+        self.dps150_cc_enabled.clicked.connect(self._mark_cc_dirty)
+        self.dps150_cc_timeout.valueChanged.connect(self._mark_cc_dirty)
+        grid.addWidget(self.dps150_cc_enabled, 1, 9, 1, 2)
+        grid.addWidget(self.dps150_cc_timeout, 2, 9)
+        grid.addWidget(self.dps150_cc_set, 2, 10)
+        layout.addWidget(self.dps150_content)
+        body.addWidget(self.dps150_card)
+        collapsed = (self.theme_settings.value("dps150_protection_collapsed", False, type=bool)
+                     if self.theme_settings is not None else False)
+        self._collapse_dps150(collapsed)
+        self.dps150_card.hide()
+
+    def _collapse_dps150(self, collapsed):
+        self.dps150_content.setVisible(not collapsed)
+        self.dps150_toggle.setArrowType(Qt.ArrowType.RightArrow if collapsed else Qt.ArrowType.DownArrow)
+        if self.theme_settings is not None:
+            self.theme_settings.setValue("dps150_protection_collapsed", collapsed)
+            self.theme_settings.sync()
+
+    @staticmethod
+    def _threshold_text(value):
+        # Strip float32 representation noise but keep fractional thresholds.
+        return f"{value:.6g}"
+
+    def _mark_dps150_dirty(self, *_):
+        if self._dps150_edit_base is None:
+            self._dps150_edit_base = self._dps150_displayed
+        self._update_controls()
+
+    def _render_dps150_protection(self, s, usable):
+        raw = s.dps150 if usable else None
+        readings = (f"Input: {raw.input_v:.3f} V\nTemperature: {raw.temperature_c:.1f} °C"
+                    if raw else "Input: —\nTemperature: —")
+        # Reserve space for normal digit-count changes and missing samples.
+        # The font is queried after styling, so DPI/theme changes are respected.
+        fm = self.dps150_readings.fontMetrics()
+        width = max(fm.horizontalAdvance("Input: 99.999 V"),
+                    fm.horizontalAdvance("Temperature: -99.9 °C")) + 2
+        if self.dps150_readings.minimumWidth() != width:
+            self.dps150_readings.setMinimumWidth(width)
+        if self.dps150_readings.text() != readings:
+            self.dps150_readings.setText(readings)
+            self.dps150_readings.setToolTip(readings)
+        actual = DPS150Protection.from_snapshot(raw) if raw is not None else None
+        for field in PROTECTION_FIELDS:
+            edit = self.dps150_edits[field.name]
+            badge = self.dps150_badges[field.name]
+            value = self._threshold_text(getattr(actual, field.name)) if actual is not None else "?"
+            badge.setText(f"{field.label} {value} {field.unit}")
+            set_property(badge, "kind", "trip" if raw and raw.protection == field.label
+                         else "on" if raw and raw.protection_code == 0 and getattr(raw, field.name) > 0 else "off")
+            if self._dps150_edit_base is None:
+                text = value if actual is not None else ""
+                if edit.text() != text:
+                    edit.setText(text)
+            base = self._dps150_edit_base
+            set_property(edit, "dirty", bool(base is not None and
+                edit.text() != self._threshold_text(getattr(base, field.name))))
+        if self._dps150_edit_base is None:
+            self._dps150_displayed = actual
+        p = s.protection
+        trip = p.trip_reason if p else None
+        self.dps150_cc_badge.setText(f"CC {p.cc_timeout_ms} ms" if p and p.cc_enabled else "CC OFF")
+        set_property(self.dps150_cc_badge, "kind", "on" if p and p.cc_enabled else "off")
+        # Keep Reset accessible even with the card collapsed. Swap it for the
+        # CC badge on a trip so the compact header does not grow unnecessarily.
+        self.dps150_cc_badge.setVisible(not bool(trip))
+        self.dps150_reset.setVisible(bool(trip))
+        if p and not self._cc_dirty:
+            self.dps150_cc_timeout.blockSignals(True)
+            self.dps150_cc_timeout.setValue(p.cc_timeout_ms)
+            self.dps150_cc_timeout.blockSignals(False)
+            self.dps150_cc_enabled.setChecked(p.cc_enabled)
+        set_property(self.dps150_cc_timeout, "dirty", self._cc_dirty)
+        summary = ""
+        if trip:
+            summary = ("Clear fault at instrument" if raw and (raw.protection_code or raw.mode_raw not in (0, 1))
+                       else "TRIPPED · OFF confirmed" if p.off_verified and raw and not raw.output_enabled
+                       else "TRIPPED · OFF not confirmed")
+            self.dps150_reset.setToolTip(
+                "Clear the hardware fault at the instrument first. Reset only clears the software latch."
+                if raw and (raw.protection_code or raw.mode_raw not in (0, 1)) else
+                "Reset the software latch after a fresh healthy OFF readback. Never enables the output.")
+        elif self._dps150_edit_base is not None:
+            summary = ("Thresholds changed — Get" if actual and not actual.values_match(self._dps150_edit_base)
+                       else "Edits pending")
+        elif self._cc_dirty:
+            summary = "CC edits pending"
+        elif not usable:
+            summary = "Waiting for readback"
+        elif not s.profile.capabilities.binary_thresholds:
+            summary = "Read-only firmware"
+        self.dps150_summary.setText(summary)
+        self.dps150_summary.setToolTip(summary)
+
+    def set_dps150_cc_protection(self):
+        try:
+            session, s = self._require()
+            if s.profile.family != "FNIRSI_DPS150":
+                raise ValueError("Select the DPS-150 first.")
+            self._require_feature(s, "cc_timeout")
+            enabled = self.dps150_cc_enabled.isChecked()
+            timeout = self.dps150_cc_timeout.value()
+            self._submit(session, "Set CC protection", lambda: session.set_software_protection(
+                enabled=enabled, timeout_ms=timeout))
+        except Exception as exc:
+            self._notify(str(exc), True)
+
+    def get_dps150_protection(self):
+        try:
+            session, s = self._require()
+            if s.profile.family != "FNIRSI_DPS150":
+                raise ValueError("Select the DPS-150 first.")
+            self._submit(session, "Get DPS-150 protection", session.get_dps150_protection)
+        except Exception as exc:
+            self._notify(str(exc), True)
+
+    def set_dps150_protection(self):
+        try:
+            session, s = self._require(off=True)
+            if s.profile.family != "FNIRSI_DPS150" or s.dps150 is None:
+                raise ValueError("No confirmed DPS-150 state.")
+            if not s.profile.capabilities.binary_thresholds:
+                raise ValueError("Protection writes are not validated for this firmware.")
+            expected = self._dps150_edit_base or self._dps150_displayed
+            if expected is None:
+                raise ValueError("Press Get to read protection thresholds.")
+            # Preserve unedited fields exactly (float32 readback), not rounded
+            # display text. This also prevents incidental writes on Set.
+            desired = DPS150Protection(*(
+                float(self.dps150_edits[p.name].text().replace(",", "."))
+                if self.dps150_edits[p.name].text() != self._threshold_text(getattr(expected, p.name))
+                else getattr(expected, p.name)
+                for p in PROTECTION_FIELDS))
+            desired.validate()
+            self._submit(session, "Set DPS-150 protection",
+                         lambda: session.set_dps150_protection(desired, expected=expected))
+        except Exception as exc:
+            self._notify(str(exc), True)
 
     def _collapse_protection(self, collapsed):
         self.protection_content.setVisible(not collapsed)
@@ -1063,12 +1352,16 @@ class MainWindow(QMainWindow):
 
     def reset_trip(self):
         try:
-            session, _ = self._require(off=True)
+            session, snapshot = self._require(off=True)
             dual = getattr(session, "channel_id", None)
             message = ("Remove the fault cause and disconnect BOTH loads and external sources. "
                        "Clearing hardware OVP may briefly energize the outputs; both will be commanded OFF."
                        if dual else "Remove the fault cause and any external voltage/current source. "
                        "Confirm the bench is safe. Output will remain OFF.")
+            if snapshot.profile.family == "FNIRSI_DPS150":
+                message = ("Remove the fault cause and any external voltage/current source. "
+                           "Hardware faults must be cleared at the instrument first. "
+                           "This only clears the software latch after a healthy OFF readback.")
             if self._confirm("Reset trip", message):
                 again, _ = self._require(off=True)
                 if again is not session:
@@ -1197,8 +1490,18 @@ class MainWindow(QMainWindow):
             if self._port_error != str(exc):
                 self._notify(f"Cannot enumerate serial ports: {exc}", True)
             self._port_error = str(exc)
+        try:
+            usb_ports = tuple((canonical_port(p), d) for p, d in self.usb_port_provider())
+            self._usb_port_error = None
+        except Exception as exc:
+            usb_ports = ()
+            if self._usb_port_error != str(exc):
+                self._notify(f"Cannot enumerate DPS-150 USB ports: {exc}", True)
+            self._usb_port_error = str(exc)
         current = self.ports.currentData()
-        self._port_cache = ports
+        self._usb_port_cache = usb_ports
+        # Never offer a known binary USB instrument for SCPI identification.
+        self._port_cache = tuple((p, d) for p, d in ports if p not in dict(usb_ports))
         self._populate_ports(current)
 
     def _populate_ports(self, current=None):
@@ -1208,9 +1511,11 @@ class MainWindow(QMainWindow):
             s.port for s in self.manager.snapshots()
             if self.manager.get(s.port).alive
         }
-        available = [(p, d) for p, d in dict(self._port_cache).items() if p not in owned]
+        usb = self.connection_interface == ConnectionInterface.USB
+        cache = self._usb_port_cache if usb else self._port_cache
+        available = [(p, d) for p, d in dict(cache).items() if p not in owned]
         existing = [(self.ports.itemData(i), self.ports.itemText(i)) for i in range(self.ports.count())]
-        target = [(p, f"{p} — {d}") for p, d in available] or [(None, "No available COM ports")]
+        target = [(p, f"{p} — {d}") for p, d in available] or [(None, "No DPS-150 USB ports" if usb else "No available COM ports")]
         if existing != target:
             self.ports.blockSignals(True)
             self.ports.clear()
@@ -1236,11 +1541,12 @@ class MainWindow(QMainWindow):
         ethernet = self.connection_interface == ConnectionInterface.ETHERNET
         self.ports.setVisible(not ethernet)
         self.refresh_button.setVisible(not ethernet)
-        self.settings_button.setVisible(not ethernet)
+        serial = self.connection_interface == ConnectionInterface.RS232
+        self.settings_button.setVisible(serial or self.connection_interface == ConnectionInterface.USB)
         self.ethernet_host.setVisible(ethernet)
         self.ethernet_port.setVisible(ethernet)
-        self.auto_refresh.setVisible(not ethernet)
-        self.auto_refresh_warning.setVisible(not ethernet and self.auto_refresh.isChecked())
+        self.auto_refresh.setVisible(serial)
+        self.auto_refresh_warning.setVisible(serial and self.auto_refresh.isChecked())
         self.connect_button.setVisible(not ethernet)
         self.ethernet_connect_button.setVisible(ethernet)
         if ethernet:
@@ -1250,11 +1556,16 @@ class MainWindow(QMainWindow):
             else:
                 side_hint = "Connect an N5700 using its IP address."
                 main_hint = "Enter the instrument IP address and click Connect."
+        elif not serial:
+            side_hint = "Connect an FNIRSI DPS-150 via USB."
+            main_hint = "Select a DPS-150 USB port and click Connect."
         else:
             side_hint = "Connect an instrument using the COM port above."
             main_hint = "Select a connection interface and available instrument, then click Connect."
         self.empty_devices.setText(side_hint)
         self.empty_hint.setText(main_hint)
+        if not ethernet:
+            self._populate_ports()
         self._update_connect_button()
 
     def _endpoint_changed(self, *_):
@@ -1266,7 +1577,7 @@ class MainWindow(QMainWindow):
 
     def _connection_target(self):
         """Canonical endpoint displayed in the toolbar; never the Devices selection."""
-        if self.connection_interface == ConnectionInterface.RS232:
+        if self.connection_interface in (ConnectionInterface.RS232, ConnectionInterface.USB):
             return self.ports.currentData()
         if self.connection_interface == ConnectionInterface.ETHERNET:
             try:
@@ -1299,9 +1610,11 @@ class MainWindow(QMainWindow):
             enabled = (self._ethernet_future is None and bool(self.ethernet_host.text().strip())
                        and session is None)
         else:
-            enabled = (self.connection_interface == ConnectionInterface.RS232
+            enabled = (self.connection_interface in (ConnectionInterface.RS232, ConnectionInterface.USB)
                        and self._connection_target() is not None and session is None)
         self.connect_button.setEnabled(not self._closing and enabled and not ethernet)
+        self.settings_button.setEnabled(not self._closing and (self.connection_interface != ConnectionInterface.USB
+                                                               or self._connection_target() is not None))
         self.ethernet_connect_button.setEnabled(bool(
             not self._closing and ethernet and enabled
             and self._connection_target() is not None))
@@ -1423,7 +1736,25 @@ class MainWindow(QMainWindow):
             self._connect_ethernet()
             return
         port = self.ports.currentData()
-        if not port or self.connection_interface != ConnectionInterface.RS232 or self._connection_session() is not None:
+        if not port or self.connection_interface not in (ConnectionInterface.RS232, ConnectionInterface.USB) or self._connection_session() is not None:
+            return
+        if self.connection_interface == ConnectionInterface.USB:
+            try:
+                if port not in dict(self._usb_port_cache):
+                    raise ValueError("Select a detected DPS-150 USB port.")
+                self._dismissed_errors.pop(port, None)
+                def demo_factory(settings):
+                    return DPS150Transport(settings, serial_factory=DPS150SimulatedSerial)
+                settings, poll_interval = self._dps150_settings_for(port)
+                self.manager.connect(settings, allow_remote=True, display=False,
+                                     refresh_on_connect=False, poll_interval=poll_interval,
+                                     name_lookup=self.device_names.get,
+                                     dps150_cc_lookup=self.dps150_cc_policies.get,
+                                     dps150_transport_factory=demo_factory if self.demo else None)
+                self._notify(f"{port}: connecting to DPS-150 via USB.")
+                self.tick()
+            except Exception as exc:
+                self._notify(f"{port}: {exc}", True)
             return
         try:
             # Each explicit Connect uses the current visible auto-refresh preference.
@@ -1488,8 +1819,51 @@ class MainWindow(QMainWindow):
             self.theme_settings.setValue(f"{self._serial_settings_prefix}/{port}", json.dumps(values))
             self.theme_settings.sync()
 
+    def _dps150_settings_for(self, port):
+        port = canonical_port(port)
+        if port in self._dps150_settings_by_port:
+            return self._dps150_settings_by_port[port]
+        if self.theme_settings is not None:
+            saved = self.theme_settings.value(f"{self._dps150_settings_prefix}/{port}", "", type=str)
+            if saved:
+                try:
+                    data = json.loads(saved)
+                    delay = data["polling_delay_ms"]
+                    if type(delay) is not int or delay not in DPS150_DELAYS_MS:
+                        raise ValueError("Unsupported polling delay")
+                    settings = DPS150Settings(port, response_timeout=data["response_timeout"])
+                    if settings.response_timeout < .1:
+                        raise ValueError("Unsupported response timeout")
+                    result = (settings, delay/1000)
+                    self._dps150_settings_by_port[port] = result
+                    return result
+                except (KeyError, TypeError, ValueError):
+                    self._notify(f"{port}: invalid saved USB settings; using defaults.", True)
+        return DPS150Settings(port), .5
+
+    def _save_dps150_settings(self, port, settings, poll_interval):
+        port = canonical_port(port)
+        delay = round(poll_interval*1000)
+        if delay not in DPS150_DELAYS_MS:
+            raise ValueError("Unsupported USB polling delay.")
+        self._dps150_settings_by_port[port] = (replace(settings, port=port), delay/1000)
+        if self.theme_settings is not None:
+            self.theme_settings.setValue(f"{self._dps150_settings_prefix}/{port}", json.dumps({
+                "response_timeout": settings.response_timeout, "polling_delay_ms": delay}))
+            self.theme_settings.sync()
+
     def open_settings(self):
         port = self.ports.currentData()
+        if self.connection_interface == ConnectionInterface.USB:
+            if not port:
+                return
+            settings, delay = self._dps150_settings_for(port)
+            dialog = DPS150SettingsDialog(settings, delay, self)
+            if dialog.exec() == QDialog.DialogCode.Accepted:
+                selected, interval = dialog.values()
+                self._save_dps150_settings(port, selected, interval)
+                self._notify(f"{port}: USB settings updated for new connections only.")
+            return
         settings = self._serial_settings_for(port) if port else self.settings
         dialog = SettingsDialog(settings, self.animate, self,
                                 poll_mode=self.poll_mode, poll_interval=self.poll_interval)
@@ -1540,6 +1914,7 @@ class MainWindow(QMainWindow):
             self._selected_session = selected_session
             self._draft_dirty = False
             self._protection_dirty = self._cc_dirty = False
+            self._dps150_edit_base = self._dps150_displayed = None
             if old_port != port:
                 self._memory_key = None
             self.unloaded.blockSignals(True)
@@ -1635,8 +2010,11 @@ class MainWindow(QMainWindow):
 
     def _update_device_card(self, item, s):
         port = s.port
+        item.setData(INTERFACE_ROLE, s.interface.value)
         if s.protection and s.protection.trip_reason:
             status, kind = "TRIPPED", "off"
+        elif s.interface == ConnectionInterface.USB and self._usable(s) and s.state.faults:
+            status, kind = "FAULT", "off" if not s.state.output_enabled else "on"
         elif s.operation:
             status, kind = s.operation, "busy"
         elif not self._usable(s):
@@ -1672,7 +2050,7 @@ class MainWindow(QMainWindow):
             title = s.alias or model
             endpoint = port.removeprefix("TCP://")
             subtitle = (f"{model} · {endpoint}" if s.alias else
-                        endpoint if s.interface == ConnectionInterface.ETHERNET else f"{endpoint} · RS-232")
+                        endpoint if s.interface == ConnectionInterface.ETHERNET else f"{endpoint} · {s.interface.value}")
             item.setText(f"{title}\n{subtitle}\n{status}   {voltage}   {current}" +
                          (f"\n{trip_data[0]}\n{trip_data[1]}" if trip_data else ""))
 
@@ -1923,6 +2301,12 @@ class MainWindow(QMainWindow):
                         if self.theme_settings is not None:
                             self.theme_settings.setValue(self._unr_settings_key, self.unr_policies.serialize())
                             self.theme_settings.sync()
+                    elif snapshot.profile.family == "FNIRSI_DPS150":
+                        self.dps150_cc_policies.set(snapshot.identity, snapshot.port,
+                            DPS150CCPolicy(snapshot.protection.cc_enabled, snapshot.protection.cc_timeout_ms))
+                        if self.theme_settings is not None:
+                            self.theme_settings.setValue(self._dps150_cc_settings_key, self.dps150_cc_policies.serialize())
+                            self.theme_settings.sync()
                 if self._session() is pending.session:
                     if pending.reset_fields:
                         self._draft_dirty = False
@@ -1934,8 +2318,17 @@ class MainWindow(QMainWindow):
                             self._propose_thresholds(result, p.hardware)
                     if pending.action == "Set CC protection":
                         self._cc_dirty = False
+                    if (pending.action in ("Set DPS-150 protection", "Get DPS-150 protection")
+                            or (pending.action == "Reset trip" and
+                                pending.session.snapshot.profile.family == "FNIRSI_DPS150")):
+                        self._dps150_edit_base = self._dps150_displayed = None
+                        if pending.action == "Reset trip":
+                            self._cc_dirty = False
+                binary = pending.session.snapshot.profile.family == "FNIRSI_DPS150"
                 suffix = (
-                    " (stored content cannot be independently read)" if pending.action == "Save"
+                    " · stored V/I verified by readback" if binary and pending.action == "Save"
+                    else " · all six groups read; working values unchanged" if binary and pending.action == "Refresh configurations"
+                    else " (stored content cannot be independently read)" if pending.action == "Save"
                     else " · check instrument" if pending.action in ("Say Hello", "Say BEEP")
                     else " · 0 V / 0.1 A / output OFF verified" if pending.action == "Refresh configurations"
                     else " · software policy applied" if pending.action == "Set CC protection"
@@ -1964,6 +2357,14 @@ class MainWindow(QMainWindow):
                             suffix = f"-CH{view.channel_id}" if hasattr(view, "channel_id") else ""
                             self._archives[view] = (view, s.identity.model if s.identity else "Unknown", s.port + suffix)
                 if s.status == SessionStatus.READY:
+                    # Like the existing memory UX: preselect only on initial
+                    # healthy OFF connection. Recall on DPS-150 only copies V/I
+                    # and never energizes the output. ON/profile revokes it.
+                    if (s.interface == ConnectionInterface.USB and s.state is not None
+                            and not s.state.output_enabled and not s.state.faults
+                            and s.protection is not None and not s.protection.trip_reason
+                            and s.state.regulation_mode == RegulationMode.OFF):
+                        self._unloaded_sessions.add(session)
                     if s.error:
                         if s.error.startswith("Auto-refresh skipped"):
                             self._unloaded_sessions.discard(session)
@@ -2049,8 +2450,21 @@ class MainWindow(QMainWindow):
         grid.removeWidget(self.ocp_enabled)
         grid.addWidget(self.ocp_enabled, 2 if n5700 else 1, 1, Qt.AlignmentFlag.AlignVCenter)
         self.memory_card.setVisible(cap.has_memory)
+        binary = profile.family == "FNIRSI_DPS150"
+        self.dps150_readings.setVisible(binary)
+        self.rename_memory.setVisible(binary)
+        self.recall_warning.setVisible(not binary)
+        self.unloaded.setToolTip(
+            "Confirm the output wiring is disconnected before loading new V/I. Refresh only reads memory."
+            if binary else "Recall can briefly energize the output. Disconnect load and relay/trigger wiring before recalls or scanning memory.")
+        self.read_memory.setToolTip("Read all 6 groups in one snapshot; no output or setting changes." if binary else
+                                   "Read all saved configurations by recalling each slot.")
+        self.save.setToolTip("Save actual working V/I to the selected memory group." if binary else "Save current instrument configuration.")
+        self.recall.setToolTip("Copy the selected stored V/I to working values; output must be OFF." if binary else "Recall selected configuration.")
         self.hello.setVisible(cap.display_text)
         self.beep.setVisible(cap.beep)
+        self.read_error_button.setVisible(profile.family != "FNIRSI_DPS150")
+        self.dps150_card.setVisible(profile.family == "FNIRSI_DPS150")
         for widget in (self.hardware_heading, self.auto_thresholds,
                        self.protection_set, self.protection_get):
             widget.setVisible(cap.hardware_protection)
@@ -2098,6 +2512,7 @@ class MainWindow(QMainWindow):
         identity_line = (f"{identity.model} · {s.port} · {identity.manufacturer}" if s.alias else
                          f"{identity.manufacturer} · {s.port}")
         transport_text = ("Ethernet · TCP" if s.interface == ConnectionInterface.ETHERNET else
+                          "USB · 115200 baud · 8N1" if s.interface == ConnectionInterface.USB else
                           f"{settings.baudrate} baud · {settings.bytesize}{settings.parity}{settings.stopbits}")
         poll_label = session.poll_mode.value
         self.metadata.setText(f"{identity_line} · {transport_text} · "
@@ -2105,7 +2520,11 @@ class MainWindow(QMainWindow):
         self.firmware_label.setText(f"FW {identity.firmware_version}")
         usable = self._usable(s)
         state = s.state
-        self._render_protection(session, s)
+        if s.profile.family == "FNIRSI_DPS150":
+            self.protection_card.hide()  # dedicated binary hardware and CC group
+            self._render_dps150_protection(s, usable)
+        else:
+            self._render_protection(session, s)
         tripped = bool(s.protection and s.protection.trip_reason)
         if usable:
             if state.output_enabled and self.unloaded.isChecked():
@@ -2119,16 +2538,18 @@ class MainWindow(QMainWindow):
             self.output_badge.set_status("TRIPPED" if tripped else "OUTPUT ON" if state.output_enabled else "OUTPUT OFF",
                                          "off" if tripped else "on" if state.output_enabled else "off")
             self.faults.setText(("TRIPPED: " + s.protection.trip_reason +
-                                 (" · OFF verified" if s.protection.off_verified else " · OFF NOT confirmed"))
+                                 (" · OFF verified" if s.protection.off_verified and not state.output_enabled
+                                  else " · OFF NOT confirmed"))
                                 if tripped else "Faults: " + ", ".join(state.faults) if state.faults else "")
             self.faults.setVisible(tripped or bool(state.faults))
-            self.applied.setText(f"Applied: {fmt(state.voltage_setpoint)} V  /  {fmt(state.current_limit)} A")
+            format_set = (lambda x: f"{x:.6f}".rstrip("0").rstrip(".") or "0") if s.interface == ConnectionInterface.USB else fmt
+            self.applied.setText(f"Applied: {format_set(state.voltage_setpoint)} V  /  {format_set(state.current_limit)} A")
             if not self._draft_dirty:
                 # Qt setText resets the cursor/selection, including while the
                 # mouse is held. Do not rewrite identical values every GUI tick.
                 for edit, value in ((self.voltage, state.voltage_setpoint),
                                     (self.current, state.current_limit)):
-                    text = fmt(value)
+                    text = format_set(value)
                     if edit.text() != text:
                         edit.setText(text)
             low = state.output_range == OutputRange.LOW
@@ -2158,20 +2579,30 @@ class MainWindow(QMainWindow):
             set_property(self.high, "active", False)
             self.sample_status.setText("Current measurements unavailable; plot contains historical samples only.")
         self._apply_dirty_style()
-        key = (s.port, s.memory, s.configurations)
+        binary_memory = s.profile.family == "FNIRSI_DPS150"
+        if binary_memory:
+            # Full snapshots arrive every poll. Avoid rebuilding the combo or
+            # closing its popup just because the observation timestamp changed.
+            names = tuple(self.preset_names.get(s.identity, s.port, n) for n in range(1, 7))
+            key = (s.port, s.memory, tuple((r.number, r.voltage, r.current) for r in s.configurations), names)
+        else:
+            key = (s.port, s.memory, s.configurations)
         if key != self._memory_key:
             previous = self.memory_slot.currentData() if self._memory_key and self._memory_key[0] == s.port else None
             self.memory_slot.blockSignals(True)
             self.memory_slot.clear()
             observed = {record.number: record for record in s.configurations}
             for slot in s.memory:
-                name = f"Slot {slot.number}"
-                if slot.name_supported:
+                name = f"M{slot.number}" if binary_memory else f"Slot {slot.number}"
+                if binary_memory and names[slot.number-1]:
+                    name += " · " + names[slot.number-1]
+                elif slot.name_supported:
                     name += " · " + (slot.name or "Unnamed")
                 record = observed.get(slot.number)
-                values = (f"{fmt(record.voltage)} V / {fmt(record.current)} A"
+                display_value = self._threshold_text if binary_memory else fmt
+                values = (f"{display_value(record.voltage)} V / {display_value(record.current)} A"
                           if record else "Unknown")
-                range_text = record.output_range.value if record else ""
+                range_text = record.output_range.value if record and not binary_memory else ""
                 full = " · ".join(x for x in (name, values, range_text) if x)
                 self.memory_slot.addItem(full, slot.number)
                 i = self.memory_slot.count()-1
@@ -2179,6 +2610,9 @@ class MainWindow(QMainWindow):
                 tooltip = (f"{full}\nLast {'saved' if record.source == 'save' else 'recalled'} values at "
                            f"{record.timestamp_utc.isoformat()} (not a live query of stored contents)."
                            if record else full+"\nStored values have not been read.")
+                if binary_memory and record:
+                    tooltip = full + "\nActual stored V/I from instrument readback. Custom name is PC-only."
+
                 self.memory_slot.setItemData(i, tooltip, Qt.ItemDataRole.AccessibleDescriptionRole)
             if previous is not None:
                 index = self.memory_slot.findData(previous)
@@ -2203,7 +2637,11 @@ class MainWindow(QMainWindow):
 
     @staticmethod
     def _limits(s):
-        return s.profile.primary_channel.limits(s.state.output_range)
+        vmax, imax = s.profile.primary_channel.limits(s.state.output_range)
+        if s.dps150 is not None:
+            # Clamp to rated and live firmware limits without rounding upward.
+            vmax, imax = min(vmax, s.dps150.limit_v), min(imax, s.dps150.limit_i)
+        return vmax, imax
 
     def _update_controls(self, *_):
         session = self._session()
@@ -2238,10 +2676,24 @@ class MainWindow(QMainWindow):
         self.unr_retry.setEnabled(unr_editable and self.unr_enabled.isChecked())
         self.auto_thresholds.setEnabled(bool(valid and hw is not None and cap and cap.hardware_protection))
         self.protection_get.setEnabled(bool(valid and hw is not None and cap and cap.hardware_protection))
+        dps150 = bool(profile and profile.family == "FNIRSI_DPS150")
+        binary_editable = bool(dps150 and cap.binary_thresholds and off and safe_condition and s.dps150 is not None)
+        for edit in self.dps150_edits.values():
+            edit.setEnabled(binary_editable)
+        self.dps150_set.setEnabled(binary_editable)
+        self.dps150_get.setEnabled(bool(dps150 and valid and s.dps150 is not None))
+        binary_cc = bool(dps150 and valid and p and not tripped and s.dps150 is not None)
+        for widget in (self.dps150_cc_enabled, self.dps150_cc_timeout, self.dps150_cc_set):
+            widget.setEnabled(binary_cc)
+        self.dps150_reset.setEnabled(bool(dps150 and off and tripped and s.dps150 is not None
+                                          and s.dps150.protection_code == 0
+                                          and s.dps150.mode_raw in (0, 1)))
         self.reset_trip_button.setEnabled(bool(off and tripped and not (n5700 and s.state.faults)))
         self.get.setEnabled(bool(valid))
         slot = self.memory_slot.currentData() is not None
         editable = valid and (off or safe_condition)
+        if s and s.interface == ConnectionInterface.USB:
+            editable = safe_condition
         for edit in (self.voltage, self.current):
             edit.setEnabled(bool(editable))
         self.apply.setEnabled(bool(editable))
@@ -2252,7 +2704,7 @@ class MainWindow(QMainWindow):
         self.hello.setEnabled(bool(idle and not tripped and cap and cap.display_text))
         self.beep.setEnabled(bool(idle and not tripped and cap and cap.beep))
         # Diagnostics remain available after TRIPPED; no reset or state change.
-        self.read_error_button.setEnabled(bool(idle and session and hasattr(session, "read_error")))
+        self.read_error_button.setEnabled(bool(idle and session and s.interface != ConnectionInterface.USB and hasattr(session, "read_error")))
         set_property(self.power_button, "confirmedPending", bool(usable and s.verification_pending))
         if s is not None and s.operation:
             self._displayed_output_action = None
@@ -2266,7 +2718,8 @@ class MainWindow(QMainWindow):
         elif usable and not s.state.output_enabled:
             self._displayed_output_action = True
             self.power_button.update_appearance("Output ON", "off")
-            self.power_button.setEnabled(bool(safe_condition and not self._draft_dirty))
+            self.power_button.setEnabled(bool(safe_condition and not self._draft_dirty
+                                               and not (dps150 and (self._dps150_edit_base is not None or self._cc_dirty))))
         elif idle:
             # Preserve the earlier safe OFF-only behavior when a sample is stale.
             self._displayed_output_action = False
@@ -2282,6 +2735,15 @@ class MainWindow(QMainWindow):
         authorized = getattr(session, "physical_session", session) in self._unloaded_sessions
         self.recall.setEnabled(bool(has_memory and authorized and off and not tripped and slot and not self._draft_dirty))
         self.read_memory.setEnabled(bool(has_memory and authorized and off and not tripped and not self._draft_dirty))
+        self.rename_memory.setEnabled(bool(dps150 and idle and slot))
+        if dps150:
+            can_write = bool(cap.binary_presets and off and safe_condition and slot and not self._draft_dirty
+                             and s.dps150 is not None)
+            self.save.setEnabled(can_write)
+            self.recall.setEnabled(can_write and authorized)
+            # Reading never changes the output, so it is also available ON
+            # and TRIPPED, independent of unloaded confirmation or draft V/I.
+            self.read_memory.setEnabled(bool(valid and has_memory))
         if getattr(session, "channel_id", None):
             # Shared memory and per-channel CC are enabled; retain unloaded
             # write policy and independent-channel guard.
@@ -2408,6 +2870,11 @@ class MainWindow(QMainWindow):
         try:
             session, s = self._require(off=enabled, clean=enabled, usable=enabled)
             if enabled:
+                if s.profile.family == "FNIRSI_DPS150":
+                    if self._dps150_edit_base is not None:
+                        raise ValueError("Set edited protection thresholds or press Get to discard them.")
+                    if self._cc_dirty:
+                        raise ValueError("Apply edited software protection settings before enabling output.")
                 state = s.state
                 if state.faults or state.regulation_mode == RegulationMode.UNKNOWN:
                     raise ValueError("Enabling blocked by faults or unknown regulation condition.")
@@ -2443,6 +2910,41 @@ class MainWindow(QMainWindow):
         except Exception as exc:
             self._notify(str(exc), True)
 
+    def rename_preset(self):
+        try:
+            session, s = self._require(usable=False)
+            if s.profile.family != "FNIRSI_DPS150":
+                return
+            slot = self.memory_slot.currentData()
+            if slot is None:
+                raise ValueError("Select a memory group.")
+            text, accepted = QInputDialog.getText(self, f"Rename M{slot}",
+                "Name stored on this PC (blank restores M-number):",
+                QLineEdit.EchoMode.Normal, self.preset_names.get(s.identity, s.port, slot) or "")
+            if not accepted:
+                return
+            again, _ = self._require(usable=False)
+            if again is not session or self.memory_slot.currentData() != slot:
+                raise ValueError("Memory group changed; rename cancelled.")
+            self._set_preset_name(session, slot, text)
+        except Exception as exc:
+            self._notify(str(exc), True)
+
+    def _set_preset_name(self, session, slot, text):
+        s = session.snapshot
+        if s.profile.family != "FNIRSI_DPS150" or s.status != SessionStatus.READY:
+            raise ValueError("DPS-150 session unavailable.")
+        name = self.preset_names.set(s.identity, s.port, slot, text)
+        if self.theme_settings is not None:
+            self.theme_settings.setValue(self._preset_names_settings_key, self.preset_names.serialize())
+            self.theme_settings.sync()
+            if self.theme_settings.status() != QSettings.Status.NoError:
+                self._notify("Name updated for this session; settings could not be saved.", True)
+                self._render_selected()
+                return
+        self._render_selected()
+        self._notify(f"{s.port} · M{slot}: {name or f'M{slot}'}.")
+
     def save_slot(self):
         try:
             session, s = self._require(off=True, clean=True)
@@ -2461,7 +2963,7 @@ class MainWindow(QMainWindow):
                 details = f"Voltage: {fmt(s.state.voltage_setpoint)} V · Current limit: {fmt(s.state.current_limit)} A"
             if not self._confirm("Overwrite memory slot",
                 f"{s.identity.model} ({s.port}) · Slot {slot}\n\n"
-                f"Save the current instrument configuration and overwrite this slot?\n"
+                f"{'Save working V/I and overwrite this group?' if s.profile.family == 'FNIRSI_DPS150' else 'Save the current instrument configuration and overwrite this slot?'}\n"
                 f"{details}\nAn unnamed slot may already contain valuable settings."):
                 return
             again, latest = self._require(off=True, clean=True)
@@ -2469,8 +2971,16 @@ class MainWindow(QMainWindow):
                 latest.state.output_range, latest.state.voltage_setpoint, latest.state.current_limit
             ) != (s.state.output_range, s.state.voltage_setpoint, s.state.current_limit):
                 raise ValueError("Target or displayed settings changed; save cancelled.")
-            self._submit(session, "Save", lambda: session.save_slot(slot, confirm_overwrite=True,
-                **({"expected_instrument": expected} if expected is not None else {})))
+            if s.profile.family == "FNIRSI_DPS150":
+                self._require_feature(s, "binary_presets")
+                if s.dps150 is None:
+                    raise ValueError("No verified memory contents.")
+                self._submit(session, "Save", lambda: session.save_slot(slot, confirm_overwrite=True,
+                    expected=s.dps150.presets[slot-1],
+                    expected_working=(s.state.voltage_setpoint, s.state.current_limit)))
+            else:
+                self._submit(session, "Save", lambda: session.save_slot(slot, confirm_overwrite=True,
+                    **({"expected_instrument": expected} if expected is not None else {})))
         except Exception as exc:
             self._notify(str(exc), True)
 
@@ -2491,15 +3001,26 @@ class MainWindow(QMainWindow):
                 if (again is not session or self.memory_slot.currentData() != slot
                         or session.physical_session not in self._unloaded_sessions):
                     raise ValueError("Recall target or authorization changed.")
-            self._submit(session, "Recall", lambda: session.recall_slots(
-                (slot,), confirm_unloaded=True, display=self.animate), reset_fields=True)
+            if s.profile.family == "FNIRSI_DPS150":
+                self._require_feature(s, "binary_presets")
+                if s.dps150 is None:
+                    raise ValueError("No verified memory contents.")
+                self._submit(session, "Recall", lambda: session.recall_slots(
+                    (slot,), confirm_unloaded=True, display=False, expected=s.dps150.presets[slot-1]), reset_fields=True)
+            else:
+                self._submit(session, "Recall", lambda: session.recall_slots(
+                    (slot,), confirm_unloaded=True, display=self.animate), reset_fields=True)
         except Exception as exc:
             self._notify(str(exc), True)
 
     def refresh_memory(self):
         try:
-            session, s = self._require(off=True, clean=True)
+            session, s = self._require()
             self._require_feature(s, "has_memory")
+            if s.profile.family == "FNIRSI_DPS150":
+                self._submit(session, "Refresh configurations", session.refresh_configurations)
+                return
+            session, s = self._require(off=True, clean=True)
             if getattr(session, "physical_session", session) not in self._unloaded_sessions:
                 raise ValueError("Confirm unloaded bench using the checkbox in Saved configurations.")
             self._submit(session, "Refresh configurations", lambda: session.refresh_configurations(

@@ -243,6 +243,9 @@ def snapshot_specs(manager):
             if (not session.alive or s.status != SessionStatus.READY or s.identity is None
                     or s.state is None or s.profile is None):
                 continue
+            binary = s.profile.family == "FNIRSI_DPS150"
+            if binary and not s.profile.capabilities.binary_thresholds:
+                continue
             views = session.channel_views or (session,)
             channels, issues = [], []
             if session.profile_reserved:
@@ -263,7 +266,12 @@ def snapshot_specs(manager):
                     issues.append("initial OUTPUT OFF not confirmed")
                 if snap.state.faults or snap.protection is None or snap.protection.trip_reason:
                     issues.append("fault or protection state not ready")
-                if hw is None:
+                if binary:
+                    # Do not represent binary thresholds as SCPI enable flags.
+                    # The lease checks real limits and all transitions at RUN.
+                    if snap.dps150 is None or snap.dps150.received_utc != snap.state.timestamp_utc:
+                        issues.append("full binary snapshot not confirmed")
+                elif hw is None:
                     issues.append("hardware protection not read")
                 elif len(views)>1 and not hw.ovp_enabled:
                     issues.append("shared-output channel OVP not enabled")

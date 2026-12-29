@@ -250,7 +250,11 @@ class OutputProfilesDialog(QDialog):
             return
         sessions, choices = {}, []
         for snapshot in self.manager.snapshots():
-            if snapshot.status != SessionStatus.READY or snapshot.identity is None or snapshot.state is None:
+            if (snapshot.status != SessionStatus.READY or snapshot.identity is None or snapshot.state is None
+                    or snapshot.profile is None):
+                continue
+            if (snapshot.profile.family == "FNIRSI_DPS150"
+                    and not snapshot.profile.capabilities.binary_thresholds):
                 continue
             session = self.manager.get(snapshot.port)
             sessions[session.session_id] = session
@@ -325,6 +329,11 @@ class OutputProfilesDialog(QDialog):
     def _update_scope(self):
         if not self._fields:
             self.scope.setText("")
+        elif self._session is not None and self._session.snapshot.profile.family == "FNIRSI_DPS150":
+            self.scope.setText("FIXED range · Full USB snapshots; all V/I steps checked against actual limits at RUN. "
+                               "Adjacent ON steps update V/I independently; dwell starts after readback."
+                               if self.is_custom else "Single USB output · dwell starts after readback. "
+                               "Actual cycle includes USB command/verification time.")
         elif len(self._fields) > 1:
             ranges = ", ".join(f"CH{ch} {r}" for ch, r, *_ in self.custom.specs)
             self.scope.setText(f"{ranges} · Both outputs switch together. Add OFF before changing V/I. Changing device/range resets steps."
@@ -594,7 +603,9 @@ class OutputProfilesDialog(QDialog):
                    and snap.state.output_enabled is False
                    and snap.state.regulation_mode == RegulationMode.OFF
                    and not snap.state.faults and snap.protection is not None
-                   and snap.protection.hardware is not None
+                   and (snap.protection.hardware is not None or
+                        (snap.profile.family == "FNIRSI_DPS150" and snap.profile.capabilities.binary_thresholds
+                         and snap.dps150 is not None and snap.dps150.received_utc == snap.state.timestamp_utc))
                    and not snap.protection.trip_reason for snap in snapshots)
 
     def _update_controls(self, *_):

@@ -5,6 +5,131 @@ All notable changes to **PowerSupplyControl** are documented in this file.
 Public releases use Semantic Versioning (MAJOR.MINOR.PATCH). The stage numbers
 below identify internal development milestones, not public release versions.
 
+## [1.5.0] — 2026-12-29
+
+### Added
+
+- FNIRSI DPS-150 support over dedicated USB binary communication (FW V1.2,
+  DF V1.0 for full control), including manual control, live input voltage
+  and temperature, polling settings, hardware OVP/OCP/OPP/OTP/LVP thresholds,
+  fault monitoring, and six hardware V/I presets with PC-side names.
+- DPS-150 integration with Power Cycling, Custom Profile and mixed-interface
+  Power Sequencing, including verified transitions, WAIT USER, STOP and
+  shared Offline recordings.
+- USB software CC supervision enabled by default (50 ms), with confirmed
+  enable and timeout settings restored per device across launches.
+- Packaged smoke test now includes a simulated DPS-150 in the four-device,
+  five-channel sequence and checks the complete recording CSV round trip.
+
+### Changed
+
+- Refined the DPS-150 header and protection layout; show input voltage and
+  temperature next to the output status indicator.
+- Release version 1.5.0 in the GUI and Windows executable metadata.
+- Compact README with collapsible feature sections and updated device table.
+
+### Validation
+
+- Project owner confirmed the hardware integration and final Stage 4.6.2
+  layout. Windows source/EXE build and CI artifact validation of this
+  release package are pending. Only the stated DPS-150 firmware combination
+  was bench-tested; software protection remains sampled, not hardware-timed.
+
+## [1.5.0-dev.9] — Development Stage 4.6.2
+
+- Move the DPS-150 input voltage and temperature to a separate two-line,
+  left-aligned readout directly before the output status indicator. Keep
+  the identity and firmware column independent; reserve width for normal
+  digit variations and show separate placeholders for unavailable values.
+  Other device headers and instrument behavior are unchanged.
+
+## [1.5.0-dev.8] — Development Stage 4.6.1
+
+- Re-deliver the current Power Sequencing GUI in the incremental update:
+  older local copies of the 1.4 development dialog only allow DEMO.
+  Restore normal-mode execution with explicit safety confirmation, while
+  preserving preflight, reservation, monitoring and verified shutdown.
+- Extend the existing normal-mode GUI regression with simulated USB
+  DPS-150 alongside RS-232 and Ethernet. No changes to the drivers or
+  default/persisted CC policy from Stage 4.6.
+
+## [1.5.0-dev.7] — Development Stage 4.6
+
+- DPS-150 software CC supervision defaults to enabled with 50 ms timeout.
+  Remember both settings after a successful Set, per instrument (USB
+  serial or COM endpoint fallback), with separate demo/live preferences.
+- Include DPS-150 V1.2 / DF V1.0 in Power Sequencing, using the verified
+  binary session lease alongside RS-232 and Ethernet sources. Support
+  SET V/I, ON/OFF, WAIT CV, WAIT USER, repeats, STOP, shared offline
+  recordings and fault cleanup. Validate the entire projected DPS-150
+  timeline before the first sequence mutation.
+- Mixed byte-level simulator tests include cross-instrument shutdown,
+  loss of USB link, preflight rejection and common recordings. Physical
+  DPS-150 sequencing and GUI/CI checks remain to be verified.
+
+## [1.5.0-dev.6] — Development Stage 4.5
+
+- USB Settings for DPS-150: per-port persisted full-snapshot polling
+  delay (100–10000 ms, default 500 ms) and response timeout.
+- Move input voltage and temperature to the device header; preselect
+  the memory Load checkbox on a new confirmed healthy OFF connection.
+  Enabling output or starting a profile revokes that selection.
+- Enable single-instrument Power Cycling and Custom Profile on DPS-150
+  V1.2 / DF V1.0 using the existing protected session reservation,
+  readback, graph recording, STOP and profile-file paths. Validate every
+  V/I transition and repeat boundary against a fresh binary snapshot.
+  Detect changed thresholds/working values and sampled protection trips;
+  do not modify memory groups or protection settings.
+- Power Sequencing for DPS-150 remains reserved for Stage 4.6. New USB
+  polling rates and profile execution await hardware validation.
+
+## [1.5.0-dev.5] — Development Stage 4.4B
+
+- Add all six DPS-150 memory groups (M1–M6) to Saved configurations.
+  Their actual V/I is read from the full binary snapshot; Refresh uses
+  one query with no recall scan or output/setpoint changes.
+- Save and Recall use independently verified V/I registers, OFF-only
+  preflight, stale-selection checks and 200 ms per-write settling.
+  These operations are enabled on the hardware-validated FW V1.2 /
+  DF V1.0 pair; no native group-select or automatic output enable.
+- Add PC-only names for individual groups, independent of other
+  instruments and separated between demo and real settings.
+- Stage 4.4A hardware trace: all six groups confirmed with 48 V/I
+  writes and original values restored; persistence across a power
+  cycle has not yet been tested.
+
+## [1.5.0-dev.4] — Development Stage 4.3
+
+- Add DPS-150 sampled software CC supervision, disabled by default, with
+  user-selectable timeout (default 1000 ms). Keep all hardware threshold
+  controls and the software timeout on a single compact input row.
+- Latch observed hardware fault codes and unknown regulation states even
+  when software CC supervision is disabled. Send OFF once when an ON flag
+  is observed, then verify a full binary snapshot. No redundant OFF write
+  if the instrument already reports OFF.
+- Display TRIPPED, record one fault marker per latch during graph capture,
+  retain the cause on reconnect to the same port in the current process,
+  and block writes/enabling until a fresh healthy OFF readback allows a
+  software-only Reset trip. No unvalidated hardware fault-clear command.
+- Communication failures do not imply successful shutdown; report whether
+  OFF could be verified. Output Profiles and Power Sequencing for DPS-150
+  remain disabled until the next stage.
+
+## [1.5.0-dev.3] — Development Stage 4.2
+
+- Add DPS-150 hardware threshold read/write: OVP, OCP, OPP, OTP and LVP.
+  V1.2 / DF V1.0 write registers confirmed by the Stage 4.1 bench test.
+- Compact collapsible Protection panel, one horizontal row for values and
+  Set/Get. Display confirmed thresholds separately from unsaved edits.
+- Get reads one full binary snapshot. Set sends only changed thresholds,
+  with fresh OFF preflight, stale-draft rejection and individual readback.
+- Keep the confirmed 200 ms protection write delay. Do not blindly retry
+  writes or roll back after uncertain communication; stop and report actual
+  state when it can be verified.
+- Preserve the existing 5 A output rating and setpoint/protection guards.
+  Zero/disable semantics, live threshold writes, trip handling and software
+  CC supervision for DPS-150 are not validated or enabled by this stage.
+
 ## [1.4.0] — 2026-12-27
 
 - Enable Power Sequencing on normal protected RS-232 and Ethernet sessions,

@@ -278,11 +278,12 @@ class GuiTests(unittest.TestCase):
         w = self.window
         selector = w.interface_selector
         self.assertEqual([selector.itemText(i) for i in range(selector.count())],
-                         ["RS-232", "Ethernet", "UART"])
+                         ["RS-232", "Ethernet", "UART", "USB"])
         self.assertEqual(w.connection_interface, "RS-232")
         self.assertTrue(selector.model().item(0).isEnabled())
         self.assertTrue(selector.model().item(1).isEnabled())
         self.assertFalse(selector.model().item(2).isEnabled())
+        self.assertTrue(selector.model().item(3).isEnabled())
         selector.setCurrentIndex(2)
         self.assertEqual(w.connection_interface, "RS-232")
         self.assertEqual(self.manager.snapshots(), ())
@@ -302,6 +303,270 @@ class GuiTests(unittest.TestCase):
         self.ready("COM37")
         self.assertEqual(set(w._device_ports), {"COM35", "COM37"})
         self.assertEqual(w.connection_interface, "RS-232")
+
+    def test_dps150_usb_demo_manual_control_and_interface_switch(self):
+        w = self.window
+        # A known USB candidate must not appear in the RS-232 selector.
+        w.port_provider = lambda: [*DEMO_PORTS, ("COM29", "USB Serial Device")]
+        w.refresh_ports()
+        self.assertEqual(w.ports.findData("COM29"), -1)
+        self.ready("COM35")
+        w.interface_selector.setCurrentIndex(w.interface_selector.findData("USB"))
+        self.assertFalse(w.disconnect_button.isEnabled())
+        self.assertTrue(w.auto_refresh.isHidden())
+        self.assertFalse(w.settings_button.isHidden())
+        self.assertEqual(w.ports.currentData(), "COM29")
+        from src.power_supply_control.gui.window import DPS150SettingsDialog
+        from src.power_supply_control.transport.dps150_transport import DPS150Settings
+        dialog = DPS150SettingsDialog(DPS150Settings("COM29"), .5, w)
+        dialog.poll_delay.setCurrentIndex(dialog.poll_delay.findData(200))
+        dialog.timeout.setValue(1.5)
+        configured, delay = dialog.values()
+        w._save_dps150_settings("COM29", configured, delay)
+        dialog.deleteLater()
+        self.ready("COM29", auto=None)
+        self.assertEqual(self.manager.get("COM29").poll_interval, .2)
+        self.assertEqual(self.manager.get("COM29").settings.response_timeout, 1.5)
+        self.assertTrue(w.unloaded.isChecked())
+        self.assertFalse(w.memory_card.isHidden())
+        self.assertEqual(w.memory_slot.count(), 6)
+        self.assertIn("M1", w.memory_slot.currentText())
+        self.assertTrue(w.rename_memory.isVisible())
+        self.assertTrue(w.read_memory.isEnabled())
+        self.assertTrue(w.protection_card.isHidden())
+        self.assertTrue(w.low.isHidden())
+        self.assertTrue(w.read_error_button.isHidden())
+        self.assertFalse(w.dps150_card.isHidden())
+        self.assertIn("Input:", w.dps150_readings.toolTip())
+        self.assertTrue(w.dps150_readings.isVisible())
+        self.assertFalse(w.dps150_card.isAncestorOf(w.dps150_readings))
+        self.field(w.voltage, "3.3")
+        self.field(w.current, "0.1")
+        self.click(w.apply)
+        s = self.manager.get("COM29")
+        self.wait(lambda: s.snapshot.operation is None and not w._pending
+                  and abs(s.snapshot.state.voltage_setpoint-3.3) < .001)
+        w.memory_slot.setCurrentIndex(w.memory_slot.findData(3))
+        self.click(w.save)
+        self.wait(lambda: not w._pending and abs(s.snapshot.configurations[2].voltage-3.3) < .001
+                  and abs(s.snapshot.configurations[2].current-.1) < .001)
+        with patch.object(QInputDialog, "getText", return_value=("FPGA test", True)):
+            self.click(w.rename_memory)
+        self.assertIn("FPGA test", w.memory_slot.currentText())
+        self.field(w.voltage, "1")
+        self.click(w.apply)
+        self.wait(lambda: not w._pending and s.snapshot.state.voltage_setpoint == 1.)
+        self.assertTrue(w.recall.isEnabled())
+        w.unloaded.setChecked(False)
+        self.assertFalse(w.recall.isEnabled())
+        w.unloaded.setChecked(True)
+        self.click(w.recall)
+        self.wait(lambda: not w._pending and abs(s.snapshot.state.voltage_setpoint-3.3)<.001)
+        self.assertFalse(s.snapshot.state.output_enabled)
+        self.click(w.power_button)
+        self.wait(lambda: s.snapshot.state.output_enabled and not w._pending)
+        self.assertFalse(w.save.isEnabled())
+        self.assertFalse(w.recall.isEnabled())
+        self.click(w.read_memory)
+        self.wait(lambda: not w._pending)
+        self.assertTrue(s.snapshot.state.output_enabled)
+        self.assertAlmostEqual(s.snapshot.state.voltage_setpoint, 3.3, places=4)
+        self.click(w.power_button)
+        self.wait(lambda: not s.snapshot.state.output_enabled and not w._pending)
+        self.select("COM35")
+        self.assertEqual(w.connection_interface, "RS-232")
+        self.assertTrue(w.dps150_card.isHidden())
+        self.assertTrue(w.dps150_readings.isHidden())
+        self.assertFalse(w.memory_card.isHidden())
+        self.assertFalse(w.read_error_button.isHidden())
+        self.select("COM29")
+        self.assertEqual(w.connection_interface, "USB")
+        self.assertTrue(w.disconnect_button.isEnabled())
+        self.click(w.disconnect_button)
+        self.wait(lambda: s.snapshot.status == SessionStatus.DISCONNECTED)
+        self.assertEqual(self.manager.get("COM35").snapshot.status, SessionStatus.READY)
+
+    def test_dps150_header_readings_next_to_indicator(self):
+        w = self.window
+        self.ready("COM35")
+        w.interface_selector.setCurrentIndex(w.interface_selector.findData("USB"))
+        self.ready("COM29", auto=None)
+        s = self.manager.get("COM29").snapshot
+        readings = w.dps150_readings
+        self.wait(lambda: readings.text().startswith("Input: 24.400 V"))
+        self.assertEqual(readings.text(), "Input: 24.400 V\nTemperature: 27.0 °C")
+        self.assertTrue(readings.alignment() & Qt.AlignmentFlag.AlignLeft)
+        self.assertTrue(readings.isVisible())
+
+        def check_geometry():
+            left = readings.mapTo(w, readings.rect().topLeft()).x()
+            right = readings.mapTo(w, readings.rect().topRight()).x()
+            badge_left = w.output_badge.mapTo(w, w.output_badge.rect().topLeft()).x()
+            metadata_right = w.metadata.mapTo(w, w.metadata.rect().topRight()).x()
+            self.assertLess(metadata_right, left)
+            self.assertGreater(badge_left, right)
+            self.assertLessEqual(badge_left - right, 12)
+            self.assertLessEqual(abs(readings.mapTo(w, readings.rect().center()).y()
+                                    - w.output_badge.mapTo(w, w.output_badge.rect().center()).y()), 2)
+            self.assertGreaterEqual(readings.width(), max(
+                readings.fontMetrics().horizontalAdvance(line)
+                for line in readings.text().splitlines()))
+            return left, readings.width()
+
+        for theme in ("light", "dark"):
+            w.theme_buttons[theme].click()
+            for width in (850, 980, 1220):
+                w.resize(width, 700)
+                QTest.qWait(60)
+                check_geometry()
+
+        # Digit changes or unavailable samples must not move the column.
+        # Render copies only; the simulated instrument itself is not changed.
+        w.timer.stop()
+        try:
+            original_geometry = check_geometry()
+            changed = replace(s, dps150=replace(s.dps150, input_v=9.9, temperature_c=9.5))
+            w._render_dps150_protection(changed, True)
+            QTest.qWait(30)
+            self.assertEqual(readings.text(), "Input: 9.900 V\nTemperature: 9.5 °C")
+            self.assertEqual(check_geometry(), original_geometry)
+            w._render_dps150_protection(s, False)
+            QTest.qWait(30)
+            self.assertEqual(readings.text(), "Input: —\nTemperature: —")
+            self.assertEqual(check_geometry(), original_geometry)
+        finally:
+            w.timer.start()
+        self.select("COM35")
+        self.assertTrue(readings.isHidden())
+        self.select("COM29")
+        self.wait(lambda: readings.isVisible() and readings.text().startswith("Input: 24.400 V"))
+
+    def test_dps150_protection_panel_and_edit_lifecycle(self):
+        w = self.window
+        self.ready("COM35")
+        w.interface_selector.setCurrentIndex(w.interface_selector.findData("USB"))
+        self.ready("COM29", auto=None)
+        s = self.manager.get("COM29")
+        w._collapse_dps150(False)
+        QTest.qWait(40)
+        self.assertTrue(w.protection_card.isHidden())
+        self.assertTrue(w.dps150_content.isVisible())
+        self.assertIn("Input:", w.dps150_readings.toolTip())
+        edits = w.dps150_edits
+        self.assertEqual(set(edits), {"ovp_v", "ocp_a", "opp_w", "otp_c", "lvp_v"})
+        controls = [*edits.values(), w.dps150_set, w.dps150_get]
+        # Every field and both buttons share a horizontal grid row.
+        grid = w.dps150_content.layout()
+        self.assertEqual({grid.getItemPosition(grid.indexOf(c))[0] for c in controls}, {2})
+        for key, value in (("ovp_v", "29.5"), ("ocp_a", "5"), ("opp_w", "145"),
+                           ("otp_c", "79"), ("lvp_v", "5.5")):
+            self.field(edits[key], value)
+        self.assertTrue(w._dps150_edit_base is not None)
+        self.assertFalse(w.power_button.isEnabled())
+        QTest.qWait(700)  # background polling must not replace a draft
+        self.assertEqual(edits["ovp_v"].text(), "29.5")
+        self.assertIn("30", w.dps150_badges["ovp_v"].text())
+        self.click(w.dps150_set)
+        self.wait(lambda: not w._pending and abs(s.snapshot.dps150.opp_w-145)<.001, "binary SET")
+        self.assertIsNone(w._dps150_edit_base)
+        self.assertIn("29.5", w.dps150_badges["ovp_v"].text())
+        self.field(edits["ovp_v"], "20")
+        self.click(w.dps150_get)
+        self.wait(lambda: not w._pending and edits["ovp_v"].text()=="29.5", "Get discards draft")
+        self.assertIsNone(w._dps150_edit_base)
+        self.click(w.power_button)
+        self.wait(lambda: s.snapshot.state.output_enabled and not w._pending)
+        self.assertFalse(w.dps150_set.isEnabled())
+        self.assertTrue(w.dps150_get.isEnabled())
+        self.assertFalse(edits["ovp_v"].isEnabled())
+        self.click(w.power_button)
+        self.wait(lambda: not s.snapshot.state.output_enabled and not w._pending)
+        self.field(edits["ovp_v"], "20")
+        self.select("COM35")
+        self.assertTrue(w.dps150_card.isHidden())
+        self.assertFalse(w.protection_card.isHidden())
+        self.select("COM29")
+        self.assertIsNone(w._dps150_edit_base)
+        self.assertEqual(edits["ovp_v"].text(), "29.5")
+
+    def test_dps150_cc_and_trip_reset(self):
+        w = self.window
+        w.interface_selector.setCurrentIndex(w.interface_selector.findData("USB"))
+        self.ready("COM29", auto=None)
+        s = self.manager.get("COM29")
+        w._collapse_dps150(False)
+        self.assertTrue(w.dps150_cc_enabled.isChecked())
+        self.assertEqual(w.dps150_cc_timeout.value(), 50)
+        grid = w.dps150_content.layout()
+        controls = [*w.dps150_edits.values(), w.dps150_set, w.dps150_get,
+                    w.dps150_cc_timeout, w.dps150_cc_set]
+        self.assertEqual({grid.getItemPosition(grid.indexOf(c))[0] for c in controls}, {2})
+        w.dps150_cc_timeout.setValue(0)
+        self.assertFalse(w.power_button.isEnabled())
+        self.click(w.dps150_cc_set)
+        self.wait(lambda: not w._pending and s.snapshot.protection.cc_enabled)
+        self.assertIn("CC 0 ms", w.dps150_cc_badge.text())
+        fake = s._dps150_driver.transport._serial
+        self.click(w.power_button)
+        self.wait(lambda: s.snapshot.state.output_enabled and not w._pending)
+        fake.mode = 0
+        self.wait(lambda: s.snapshot.protection.trip_reason == "CC TIMEOUT"
+                  and w.dps150_reset.isVisible() and w.dps150_reset.isEnabled())
+        self.assertFalse(w.power_button.isEnabled())
+        w._collapse_dps150(True)
+        self.assertTrue(w.dps150_reset.isVisible())
+        self.click(w.dps150_reset)
+        self.wait(lambda: not w._pending and not s.snapshot.protection.trip_reason
+                  and w.dps150_reset.isHidden())
+        self.assertFalse(s.snapshot.state.output_enabled)
+        fake.protection = 1
+        self.wait(lambda: s.snapshot.protection.trip_reason == "OVP" and w.dps150_reset.isVisible())
+        self.assertFalse(w.dps150_reset.isEnabled())
+        fake.protection = 0
+        self.wait(lambda: w.dps150_reset.isEnabled())
+        self.click(w.dps150_reset)
+        self.wait(lambda: not w._pending and not s.snapshot.protection.trip_reason)
+        self.assertFalse(fake.output)
+
+    def test_dps150_cc_policy_saved_and_restored_in_new_window(self):
+        w = self.window
+        with TemporaryDirectory() as folder:
+            filename = str(Path(folder)/"gui.ini")
+            w.theme_settings = QSettings(filename, QSettings.Format.IniFormat)
+            w.interface_selector.setCurrentIndex(w.interface_selector.findData("USB"))
+            self.ready("COM29", auto=None)
+            w._collapse_dps150(False)
+            self.assertTrue(w.dps150_cc_enabled.isChecked())
+            self.assertEqual(w.dps150_cc_timeout.value(), 50)
+            self.click(w.dps150_cc_enabled)
+            w.dps150_cc_timeout.setValue(75)
+            self.click(w.dps150_cc_set)
+            self.wait(lambda: not w._pending and
+                      not self.manager.get("COM29").snapshot.protection.cc_enabled)
+            self.assertIsNotNone(w.theme_settings.value("demo_dps150_cc_policies"))
+            self.assertIsNone(w.theme_settings.value("dps150_cc_policies"))
+            # An uncommitted checkbox change must not overwrite the policy.
+            self.click(w.dps150_cc_enabled)
+            manager = DeviceManager(transport_factory=DemoTransport, poll_interval=.1)
+            other = MainWindow(manager, lambda: DEMO_PORTS, demo=True,
+                               theme_settings=QSettings(filename, QSettings.Format.IniFormat),
+                               log_directory=Path(folder)/"other_logs")
+            other.show()
+            try:
+                other.interface_selector.setCurrentIndex(other.interface_selector.findData("USB"))
+                other.ports.setCurrentIndex(other.ports.findData("COM29"))
+                other.connect_button.click()
+                self.wait(lambda: "COM29" in other._device_ports)
+                self.wait(lambda: other._usable(manager.get("COM29").snapshot))
+                self.assertFalse(other.dps150_cc_enabled.isChecked())
+                self.assertEqual(other.dps150_cc_timeout.value(), 75)
+                self.assertEqual(other.dps150_cc_badge.text(), "CC OFF")
+            finally:
+                other.close()
+                manager.close(5)
+                other.deleteLater()
+                QTest.qWait(100)
+                w.theme_settings = None
 
     def test_ethernet_identification_keeps_serial_session_and_is_demo_only(self):
         from threading import Event
