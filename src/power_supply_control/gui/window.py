@@ -2457,10 +2457,13 @@ class MainWindow(QMainWindow):
         self.unloaded.setToolTip(
             "Confirm the output wiring is disconnected before loading new V/I. Refresh only reads memory."
             if binary else "Recall can briefly energize the output. Disconnect load and relay/trigger wiring before recalls or scanning memory.")
-        self.read_memory.setToolTip("Read all 6 groups in one snapshot; no output or setting changes." if binary else
-                                   "Read all saved configurations by recalling each slot.")
-        self.save.setToolTip("Save actual working V/I to the selected memory group." if binary else "Save current instrument configuration.")
-        self.recall.setToolTip("Copy the selected stored V/I to working values; output must be OFF." if binary else "Recall selected configuration.")
+        # The memory widgets are shared by all profiles. Keep the DPS-150
+        # explanations for its different memory semantics, but clear them
+        # when returning to SCPI instruments (including after a USB switch).
+        # The SCPI safety warning remains on the unloaded checkbox and icon.
+        self.read_memory.setToolTip("Read all 6 groups in one snapshot; no output or setting changes." if binary else "")
+        self.save.setToolTip("Save actual working V/I to the selected memory group." if binary else "")
+        self.recall.setToolTip("Copy the selected stored V/I to working values; output must be OFF." if binary else "")
         self.hello.setVisible(cap.display_text)
         self.beep.setVisible(cap.beep)
         self.read_error_button.setVisible(profile.family != "FNIRSI_DPS150")

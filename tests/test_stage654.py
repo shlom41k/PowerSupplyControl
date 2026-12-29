@@ -301,9 +301,37 @@ class LongGraphTests(unittest.TestCase):
             archive=GraphPanel(archive=True)
             self.addCleanup(self.close,archive)
             archive.bind_file(load_csv(path))
-            self.assertEqual(len(archive.events),1)
-            self.assertEqual(archive.events[0].kind,"sequence")
-            self.assertEqual(len(archive._event_items),1)
+            self.assertEqual(len(archive.events), 1)
+            event = archive.events[0]
+            self.assertEqual(event.kind, "sequence")
+            self.assertIn("OUTPUT ON confirmed", event.reason)
+
+            def verify_lines(keys):
+                # One stored event is drawn at the same timestamp on every
+                # visible separate graph. Only the top graph has a caption.
+                self.assertEqual(len(archive._event_items), len(keys))
+                for (view, line), key in zip(archive._event_items, keys):
+                    self.assertIs(view, archive.plots[key].getViewBox())
+                    self.assertAlmostEqual(line.value(), event.timestamp)
+                    self.assertIn("OUTPUT ON confirmed", line.toolTip())
+                    self.assertNotIn("verification pending", line.toolTip())
+                labels = [line.label.format for _, line in archive._event_items
+                          if getattr(line, "label", None) is not None]
+                self.assertEqual(labels, ["ON"])
+
+            verify_lines(("voltage", "current", "power"))
+            archive.visibility["current"].setChecked(False)
+            verify_lines(("voltage", "power"))
+            archive.visibility["current"].setChecked(True)
+            verify_lines(("voltage", "current", "power"))
+
+            archive.set_layout_mode(True)
+            self.assertEqual(len(archive._event_items), 1)
+            view, line = archive._event_items[0]
+            self.assertIs(view, archive.combined_plot.views["voltage"])
+            self.assertAlmostEqual(line.value(), event.timestamp)
+            self.assertEqual(line.label.format, "ON")
+            self.assertEqual(len(archive.events), 1)
 
     def test_events_toggle_clear_and_archive_protection_markers(self):
         self.r.start()

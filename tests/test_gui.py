@@ -333,6 +333,9 @@ class GuiTests(unittest.TestCase):
         self.assertIn("M1", w.memory_slot.currentText())
         self.assertTrue(w.rename_memory.isVisible())
         self.assertTrue(w.read_memory.isEnabled())
+        self.assertIn("one snapshot", w.read_memory.toolTip())
+        self.assertIn("working V/I", w.save.toolTip())
+        self.assertIn("output must be OFF", w.recall.toolTip())
         self.assertTrue(w.protection_card.isHidden())
         self.assertTrue(w.low.isHidden())
         self.assertTrue(w.read_error_button.isHidden())
@@ -379,8 +382,15 @@ class GuiTests(unittest.TestCase):
         self.assertTrue(w.dps150_readings.isHidden())
         self.assertFalse(w.memory_card.isHidden())
         self.assertFalse(w.read_error_button.isHidden())
+        for widget in (w.save, w.recall, w.read_memory):
+            self.assertEqual(widget.toolTip(), "")
+        self.assertIn("energize", w.unloaded.toolTip())
+        self.assertFalse(w.recall_warning.isHidden())
         self.select("COM29")
         self.assertEqual(w.connection_interface, "USB")
+        self.assertIn("one snapshot", w.read_memory.toolTip())
+        self.assertIn("working V/I", w.save.toolTip())
+        self.assertIn("output must be OFF", w.recall.toolTip())
         self.assertTrue(w.disconnect_button.isEnabled())
         self.click(w.disconnect_button)
         self.wait(lambda: s.snapshot.status == SessionStatus.DISCONNECTED)
@@ -1265,7 +1275,7 @@ class GuiTests(unittest.TestCase):
         self.ready("COM35")
         controls = [w.connect_button, w.disconnect_button, *w.theme_buttons.values(),
                     w.power_button, w.apply, w.voltage, w.current,
-                    w.recall, w.read_memory, w.memory_slot]
+                    w.save, w.recall, w.read_memory, w.memory_slot]
         for widget in controls:
             self.assertEqual(widget.toolTip(), "", str(widget))
         self.assertEqual(w.devices.item(0).toolTip(), "")
