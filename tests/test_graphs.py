@@ -324,6 +324,54 @@ class GraphTests(unittest.TestCase):
             d.deleteLater()
             QTest.qWait(20)
 
+    def test_csv_import_user_marker_roundtrip(self):
+        from src.power_supply_control.csv_recording import load_csv
+        from src.power_supply_control.offline_analysis import CursorPoint
+        self.populate()
+        with TemporaryDirectory() as folder:
+            original = Path(folder) / "original.csv"
+            annotated = Path(folder) / "annotated.csv"
+            edited = Path(folder) / "edited.csv"
+            export_csv(self.session.recording.snapshot(), original, model="E3645A", port="COM35")
+            original_bytes = original.read_bytes()
+            d = ArchiveDialog()
+            try:
+                d.show()
+                d.open_file(original)
+                for _ in range(100):
+                    if d.panel.file_recording is not None:
+                        break
+                    QTest.qWait(20)
+                p = d.panel
+                self.assertIsNotNone(p.file_recording)
+                marker = UserMarker(CursorPoint.from_row(p.rows[12]), "voltage", "Включение DDR")
+                p._add_user_marker(marker)
+                p.mode.setCurrentIndex(p.mode.findData("last"))
+                p.interval.setCurrentIndex(p.interval.findData(10))
+                p.visibility["current"].setChecked(False)
+                p.save_csv(annotated)
+                self.assertEqual(load_csv(annotated).snapshot.count, 61)
+                self.assertEqual(load_csv(annotated).user_markers, (marker,))
+                d.open_file(annotated)
+                for _ in range(100):
+                    if p.file_recording is not None and p.file_recording.path == annotated:
+                        break
+                    QTest.qWait(20)
+                self.assertEqual(p.file_recording.path, annotated)
+                self.assertEqual(p.user_markers, [marker])
+                p._rename_user_marker(0, "SSD")
+                p.save_csv(edited)
+                self.assertEqual(load_csv(edited).user_markers[0].caption, "SSD")
+                p._delete_user_marker(0)
+                p.save_csv(edited)
+                self.assertEqual(load_csv(edited).user_markers, ())
+                self.assertEqual(original.read_bytes(), original_bytes)
+            finally:
+                d.dispose()
+                d.close()
+                d.deleteLater()
+                QTest.qWait(20)
+
     def test_csv_import_combined_independent_y_and_png(self):
         self.populate()
         with TemporaryDirectory() as folder:
@@ -346,7 +394,7 @@ class GraphTests(unittest.TestCase):
                 self.assertIsNone(p.session)
                 self.assertEqual(len(p.rows), 61)
                 self.assertFalse(p.clear_button.isEnabled())
-                self.assertFalse(p.save_csv_button.isEnabled())
+                self.assertTrue(p.save_csv_button.isEnabled())
                 self.assertTrue(p.save_png_button.isEnabled())
                 d.display_mode.setCurrentIndex(1)
                 QTest.qWait(80)

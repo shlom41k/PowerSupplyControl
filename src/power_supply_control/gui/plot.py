@@ -13,11 +13,12 @@ from PySide6.QtCore import QDateTime, QPoint, QPointF, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import QColor, QPainter, QPixmap
 from PySide6.QtWidgets import (
     QBoxLayout, QButtonGroup, QCheckBox, QComboBox, QDateTimeEdit, QDialog, QFileDialog, QHBoxLayout,
-    QDialogButtonBox, QFormLayout, QLabel, QLayout, QLineEdit, QPushButton, QRadioButton, QSlider, QSizePolicy, QVBoxLayout, QWidget, QToolButton,
+    QDialogButtonBox, QFormLayout, QLabel, QLayout, QLineEdit, QMessageBox, QPushButton, QRadioButton, QSlider, QSizePolicy, QVBoxLayout, QWidget, QToolButton,
 )
 
-from ..recording import BLOCK_ROWS, COLUMNS, export_csv
-from ..csv_recording import load_csv, ImportCancelled
+from ..recording import BLOCK_ROWS, COLUMNS, export_csv, graph_events, marker_caption, marker_label_ids
+from ..csv_recording import load_offline_csv, ImportCancelled
+from ..sequence_csv import CsvSequenceRecording
 from ..offline_analysis import CursorPoint, UserMarker, delta_text, CHANNEL_UNITS, MAX_MARKER_CAPTION
 from .theme import BLUE, GREEN, POWER, MUTED, OFF_RED, themed, set_property
 from .widgets import compact_button, action_icon
@@ -39,6 +40,21 @@ Y_MIN_SPAN = 1e-12
 CURSOR_A = "#e8c67c"
 CURSOR_B = "#c49af5"
 USER_MARKER = "#49d3dc"
+
+
+def csv_destination(parent, path):
+    """Confirm an overwrite if automatic suffix insertion hid it from Qt."""
+    if Path(path).suffix:
+        return path
+    target = path + ".csv"
+    if Path(target).exists():
+        answer = QMessageBox.question(parent, "Replace CSV?",
+                                      f"Replace the existing file?\n{target}",
+                                      QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                                      QMessageBox.StandardButton.No)
+        if answer != QMessageBox.StandardButton.Yes:
+            return None
+    return target
 
 
 class _YLimitEdit(QLineEdit):
@@ -350,6 +366,8 @@ class GraphPanel(QWidget):
         self.notify = notify or (lambda *args: None)
         self.session = None
         self.file_recording = None
+        self._file_marker_binding = None
+        self._file_marker_cache = ()
         self.combined_mode = False
         self.model = ""
         self.port = ""
@@ -532,12 +550,12 @@ class GraphPanel(QWidget):
             self.add_marker_button.setToolTip("Click a graph to place a labelled marker on an original sample.")
             self.manage_markers_button = _button("Markers…", self._manage_markers)
             self.manage_markers_button.setAutoDefault(False)
-            self.manage_markers_button.setToolTip("Rename or delete markers. Markers stay in this view and appear in PNG exports.")
+            self.manage_markers_button.setToolTip("Rename or delete markers. Save CSV preserves them; Save PNG includes visible markers.")
             analysis.addWidget(self.add_marker_button)
             analysis.addWidget(self.manage_markers_button)
             analysis.addStretch()
             self.marker_status = _muted("0 markers")
-            self.marker_status.setToolTip("Annotations are not written into the source CSV.")
+            self.marker_status.setToolTip("Use Save CSV to keep annotations. Imported files are not changed automatically.")
             analysis.addWidget(self.marker_status)
             self.content_layout.addLayout(analysis)
 
@@ -951,6 +969,8 @@ class GraphPanel(QWidget):
         super().resizeEvent(event)
         if hasattr(self, "_toolbar"):
             self._reflow_controls()
+            if getattr(self, "events", ()):
+                self._draw_events()
 
     def _reflow_controls(self):
         """Join natural-width groups when they actually fit the available space.
@@ -1003,6 +1023,9 @@ class GraphPanel(QWidget):
 
     def _reset_binding(self, session, model, port, file_recording=None):
         self._timer.stop()
+        if self.archive and self.file_recording is not None:
+            self._file_marker_binding = self.file_recording
+            self._file_marker_cache = tuple(self.user_markers)
         # Previously hidden channels/layouts may still own graphics buffers.
         groups = [(self.curves, self.dots)]
         if self.combined_plot is not None:
@@ -1052,7 +1075,11 @@ class GraphPanel(QWidget):
         self._reset_binding(None, recording.model, recording.port, recording)
         self.rows = data_array(recording.snapshot)
         self._count = len(self.rows)
-        self.events = recording.snapshot.events
+        self.events = graph_events(recording.snapshot.events)
+        if self._file_marker_binding is not recording:
+            self._file_marker_binding = recording
+            self._file_marker_cache = recording.user_markers
+        self.user_markers.extend(self._file_marker_cache)
         if self.mode.currentData() == "range":
             self._init_custom_range()
         self._filter_rows()
@@ -1082,7 +1109,7 @@ class GraphPanel(QWidget):
             self._archive_snapshot = snapshot
             self.rows = data_array(snapshot)
             self._count = snapshot.count
-            self.events = snapshot.events
+            self.events = graph_events(snapshot.events)
         else:
             mode = self.mode.currentData()
             view = recording.view(since=None if force else self.revision,
@@ -1094,7 +1121,7 @@ class GraphPanel(QWidget):
             self._recording_view = view
             self.revision, self.running = view.revision, view.running
             self._count = view.count
-            self.events = view.events
+            self.events = graph_events(view.events)
             if mode == "range" and self._custom_bounds is None and view.count:
                 self._init_custom_range()
             if view.count <= POINT_BUDGET:
@@ -1174,7 +1201,8 @@ class GraphPanel(QWidget):
                 self.cursor_check.setChecked(False)
             self._reflow_controls()
             return
-        self.save_csv_button.setEnabled(has_session and not self.running and n > 0)
+        self.save_csv_button.setEnabled(has_source and not self.running and
+                                        (n > 0 or bool(self.events)))
         self.save_png_button.setEnabled(has_source and not self.running and visible_n > 0)
         self.cursor_check.setEnabled(has_source and not self.running and visible_n > 0)
         if not self.cursor_check.isEnabled():
@@ -1224,10 +1252,16 @@ class GraphPanel(QWidget):
             lo, hi = self._recording_view.first, self._recording_view.last
         elif len(self.rows):
             lo, hi = float(self.rows[:, 0].min()), float(self.rows[:, 0].max())
+        elif self.events:
+            lo = min(e.timestamp for e in self.events)
+            hi = max(e.timestamp for e in self.events)
         else:
             hi = QDateTime.currentDateTime().toSecsSinceEpoch()
             lo = hi-60
-        if self._count:
+        if self.events:
+            lo = min(lo, min(e.timestamp for e in self.events))
+            hi = max(hi, max(e.timestamp for e in self.events))
+        if self._count or self.events:
             # QDateTimeEdit shows whole seconds; include the entire end second.
             lo, hi = int(np.floor(lo)), int(np.ceil(hi))
             hi = max(hi, lo+1)
@@ -1374,27 +1408,44 @@ class GraphPanel(QWidget):
             return
         lo, hi = self._filter_bounds() if self.mode.currentData() == "last" else self._data_bounds()
         events = tuple(e for e in self.events if lo <= e.timestamp <= hi) if self.events_check.isChecked() else ()
+        # Dense continuous sequences can have thousands of markers. Draw only
+        # the visible time region and bound scene items; zoom restores detail.
+        seq = [e for e in events if e.kind == "sequence" and marker_caption(e) in ("ON", "OFF") and
+               (self._view is None or self._view[0] <= e.timestamp <= self._view[1])]
+        if len(seq) > 240:
+            last = seq[-1]
+            seq = seq[::ceil(len(seq)/240)]
+            if seq[-1] != last:
+                seq.append(last)
+        seq_ids = {e.id for e in seq}
+        events = tuple(e for e in events if e.kind != "sequence"
+                       or marker_caption(e) not in ("ON", "OFF") or e.id in seq_ids)
         shown = tuple(key for key, check in self.visibility.items() if check.isChecked())
-        signature = (events, self.combined_mode, shown)
+        span = self._view or self._filter_bounds()
+        # Reserve readable caption spacing on the top visible chart.
+        # Vertical markers remain synchronized on every shown chart.
+        label_ids = marker_label_ids(events, *span, max(1, self.plot_area.width()-100))
+        signature = (events, self.combined_mode, shown, label_ids)
         if signature == self._event_signature:
             return
         self._event_signature = signature
         self._clear_events()
-        ink = themed(OFF_RED)
-        for event in events:
+        # Paint alarms last so that a nearby command cannot obscure them.
+        for event in sorted(events, key=lambda e: marker_caption(e) not in ("ON", "OFF")):
+            caption = marker_caption(event)
+            ink = themed(GREEN if caption == "ON" else BLUE if caption == "OFF" else OFF_RED)
             local = datetime.fromtimestamp(event.timestamp).strftime("%Y-%m-%d %H:%M:%S.%f")[:-3]
             outcome = ("Output OFF confirmed" if event.off_verified is True else
                        "Output OFF NOT confirmed" if event.off_verified is False else "OFF verification pending")
-            tip = f"{event.reason} · {local} · {outcome}"
+            tip = (f"{event.reason} · {local}" if event.kind == "sequence"
+                   else f"{event.reason} · {local} · {outcome}")
             def add(view, item):
                 view.addItem(item, ignoreBounds=True)
                 item.setZValue(30)
                 item.setToolTip(tip)
                 self._event_items.append((view, item))
-            def line(view):
-                label = (event.reason.replace("OVERVOLTAGE_PROTECTION", "OVP")
-                         .replace("OVERCURRENT_PROTECTION", "OCP")
-                         .replace("COMMUNICATION / VERIFICATION FAILURE", "COMM / VERIFY"))
+            def line(view, *, show_label):
+                label = caption if show_label and event.id in label_ids else None
                 marker = pg.InfiniteLine(pos=event.timestamp, angle=90, movable=False,
                         pen=pg.mkPen(ink, width=1.5, style=Qt.PenStyle.DashLine),
                         label=label, labelOpts={"color": ink, "position": .86})
@@ -1403,13 +1454,13 @@ class GraphPanel(QWidget):
                 marker.addMarker("o", position=.94, size=9)
                 add(view, marker)
             if self.combined_mode:
-                line(self.combined_plot.views["voltage"])
+                line(self.combined_plot.views["voltage"], show_label=True)
             for key, _, _, _, column in CHANNELS:
                 if key not in shown:
                     continue
                 view = self.combined_plot.views[key] if self.combined_mode else self.plots[key].getViewBox()
                 if not self.combined_mode:
-                    line(view)
+                    line(view, show_label=bool(shown) and key == shown[0])
                 if event.sample is not None:
                     ts, *values = event.sample
                     if lo <= ts <= hi:
@@ -1824,11 +1875,21 @@ class GraphPanel(QWidget):
         name = f"{self.model}_{self.port}_{datetime.now():%Y%m%d_%H%M%S}{suffix}"
         return str(Path.home()/name.translate(str.maketrans({c: "_" for c in '<>:"/\\|?*'})))
 
-    def save_csv(self, path):
-        if self.session is None:
+    def _csv_payload(self):
+        if self.file_recording is not None:
+            snapshot = self.file_recording.snapshot
+        elif self.session is not None:
+            snapshot = self._archive_snapshot if self.archive else self.session.recording.view()
+        else:
             raise ValueError("No recording selected.")
-        snapshot = self._archive_snapshot if self.archive else self.session.recording.view()
-        export_csv(snapshot, path, model=self.model, port=self.port)
+        if snapshot is None or snapshot.running:
+            raise ValueError("Stop recording before saving CSV.")
+        markers = tuple(self.user_markers) if self.archive else ()
+        return snapshot, self.model, self.port, markers
+
+    def save_csv(self, path):
+        snapshot, model, port, markers = self._csv_payload()
+        export_csv(snapshot, path, model=model, port=port, user_markers=markers)
 
     def _png_image(self):
         if self.collapsed or self.running or not len(self.filtered):
@@ -1866,14 +1927,23 @@ class GraphPanel(QWidget):
     def choose_csv(self):
         if not self.save_csv_button.isEnabled():
             return
-        snapshot = self._archive_snapshot if self.archive else self.session.recording.view()
-        model, port = self.model, self.port
-        path, _ = QFileDialog.getSaveFileName(self, "Save graph data", self._suggested_path(".csv"),
+        try:
+            snapshot, model, port, markers = self._csv_payload()
+        except Exception as exc:
+            self.notify(str(exc), True)
+            return
+        suggested = self._suggested_path(".csv")
+        if self.file_recording is not None:
+            original = self.file_recording.path
+            suggested = str(original.with_name(original.stem + "_annotated.csv"))
+        path, _ = QFileDialog.getSaveFileName(self, "Save graph data", suggested,
                                               "CSV files (*.csv)")
         if path:
             try:
-                path = self._with_suffix(path, ".csv")
-                export_csv(snapshot, path, model=model, port=port)
+                path = csv_destination(self, path)
+                if path is None:
+                    return
+                export_csv(snapshot, path, model=model, port=port, user_markers=markers)
                 self.notify(f"Saved {snapshot.count:,} graph points to {path}")
             except Exception as exc:
                 self.notify(str(exc), True)
@@ -1918,6 +1988,8 @@ class ArchiveDialog(QDialog):
         self.setSizeGripEnabled(True)
         root = QVBoxLayout(self)
         self._entries = []
+        self._sequence_entries = []
+        self.sequence_panel = None
         self._file = None
         self._selected_entries = []
         self._notify = notify
@@ -1948,7 +2020,7 @@ class ArchiveDialog(QDialog):
         self.panel = GraphPanel(archive=True, notify=self._report)
         root.addWidget(self.panel, 1)
         self.display_mode.currentIndexChanged.connect(
-            lambda *_: self.panel.set_layout_mode(self.display_mode.currentData()))
+            self._layout_changed)
         self.notice = _muted("Open a measurement CSV or select a stopped session.")
         self.notice.setWordWrap(True)
         self.notice.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
@@ -1963,22 +2035,73 @@ class ArchiveDialog(QDialog):
         if self._notify:
             self._notify(message, error)
 
-    def set_entries(self, entries):
+    def set_entries(self, entries, sequence_entries=None):
         self._entries = list(entries)
+        if sequence_entries is not None:
+            self._sequence_entries = list(sequence_entries)
         self._rebuild_selector()
 
+    def set_sequence_entries(self, entries):
+        self._sequence_entries = list(entries)
+        self._rebuild_selector()
+
+    def _layout_changed(self, *_):
+        combined = self.display_mode.currentData()
+        if self.sequence_panel is not None and self.sequence_panel.recording is not None:
+            self.sequence_panel.set_layout_mode(combined)
+        else:
+            self.panel.set_layout_mode(combined)
+
+    def apply_theme(self):
+        self.panel.apply_theme()
+        if self.sequence_panel is not None:
+            self.sequence_panel.apply_theme()
+
+    def _show_sequence(self, recording, *, file_recording=None):
+        if self.sequence_panel is None:
+            # Instantiate the more expensive multi-source graphics only on demand.
+            from .sequence_archive import SequenceArchivePanel
+            self.sequence_panel = SequenceArchivePanel(self, notify=self._report)
+            self.layout().insertWidget(self.layout().indexOf(self.panel)+1, self.sequence_panel, 1)
+        self.panel.bind(None)
+        self.panel.hide()
+        self.sequence_panel.bind(recording, file_recording=file_recording)
+        self.sequence_panel.show()
+        self.sequence_panel.set_layout_mode(self.display_mode.currentData())
+
+    def _show_ordinary(self):
+        if self.sequence_panel is not None:
+            self.sequence_panel.bind(None)
+            self.sequence_panel.hide()
+        self.panel.set_layout_mode(self.display_mode.currentData())
+        self.panel.show()
+
     def _rebuild_selector(self, *, select_file=False):
-        previous = self.panel.file_recording or self.panel.session
+        previous = ((self.sequence_panel.file_recording or self.sequence_panel.recording)
+                    if self.sequence_panel is not None and self.sequence_panel.recording is not None else
+                    self.panel.file_recording or self.panel.session)
         self.selector.blockSignals(True)
         self.selector.clear()
         self._selected_entries = []
         selected_index = -1
         if self._file is not None:
             data = self._file
-            self.selector.addItem(f"CSV · {data.model} · {data.port} · {data.path.name} · {data.snapshot.count:,} points")
-            self._selected_entries.append(("file", data))
+            if isinstance(data, CsvSequenceRecording):
+                self.selector.addItem(f"CSV · Sequence · {data.path.name} · {len(data.archive.series)} channels · "
+                                      f"{data.archive.count:,} points")
+                self._selected_entries.append(("sequence_file", data))
+            else:
+                self.selector.addItem(f"CSV · {data.model} · {data.port} · {data.path.name} · {data.snapshot.count:,} points")
+                self._selected_entries.append(("file", data))
             if select_file or previous is data:
                 selected_index = 0
+        for sequence in reversed(self._sequence_entries):
+            stamp = datetime.fromtimestamp(sequence.started_at).strftime("%d.%m %H:%M:%S")
+            if sequence is previous and not select_file:
+                selected_index = len(self._selected_entries)
+            self.selector.addItem(f"Sequence · {stamp} · {sequence.run_id[:8]} · {sequence.phase} · "
+                                  f"{len(sequence.series)} channels · {sequence.count:,} points")
+            self._selected_entries.append(("sequence", sequence))
         for session, model, port in self._entries:
             running, count, _ = session.recording.status()
             if running or not (count or session.recording.event_count()):
@@ -2004,9 +2127,18 @@ class ArchiveDialog(QDialog):
         i = self.selector.currentIndex()
         if 0 <= i < len(self._selected_entries):
             kind, source = self._selected_entries[i]
+            if kind == "sequence":
+                self._show_sequence(source)
+                self._report("Power Sequencing · completed run · PC local time · Save CSV to retain data and markers.")
+                return
+            if kind == "sequence_file":
+                self._show_sequence(source.archive, file_recording=source)
+                self._report(f"CSV · {source.path} · PC local time · changes saved only with Save CSV.")
+                return
+            self._show_ordinary()
             if kind == "file":
                 self.panel.bind_file(source)
-                self._report(f"CSV · {source.path} · read-only · PC local time")
+                self._report(f"CSV · {source.path} · PC local time · changes saved only with Save CSV.")
             else:
                 session, model, port = source
                 if session.recording.status()[0]:
@@ -2016,6 +2148,7 @@ class ArchiveDialog(QDialog):
                 self.panel.bind(session, model=model, port=port)
                 self._report("Session snapshot · original samples are held in memory until application exit.")
         else:
+            self._show_ordinary()
             self.panel.bind(None)
             self._report("Open a measurement CSV or select a stopped session.")
 
@@ -2031,7 +2164,7 @@ class ArchiveDialog(QDialog):
         self._cancel_import = Event()
         self.open_csv_button.setEnabled(False)
         self._report(f"Reading {Path(path).name}…")
-        self._future = self._executor.submit(load_csv, path, cancelled=self._cancel_import.is_set)
+        self._future = self._executor.submit(load_offline_csv, path, cancelled=self._cancel_import.is_set)
         self._import_timer.start()
 
     def _finish_import(self):
@@ -2059,6 +2192,9 @@ class ArchiveDialog(QDialog):
         self._cancel_import.set()
         if not self._disposed and not self.panel._disposed:
             self.panel.bind(None)  # release full-resolution session graphics/snapshot
+            if self.sequence_panel is not None:
+                self.sequence_panel.bind(None)
+                self.sequence_panel.hide()
         super().closeEvent(event)
 
     def dispose(self):
@@ -2069,3 +2205,5 @@ class ArchiveDialog(QDialog):
         self._import_timer.stop()
         self._executor.shutdown(wait=False, cancel_futures=True)
         self.panel.dispose()
+        if self.sequence_panel is not None:
+            self.sequence_panel.dispose()

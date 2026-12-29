@@ -2,6 +2,7 @@
   <img src="./src/power_supply_control/resources/PowerSupplyControl.png" alt="PowerSupplyControl icon" width="100">
 </p>
 
+
 # Power Supply Control
 
 **PowerSupplyControl** is a Windows desktop application for controlling, monitoring and recording data from Agilent / HP / Keysight programmable DC power supplies over RS-232 and Ethernet (SCPI).
@@ -10,15 +11,17 @@ It provides a single workspace for multiple instruments, making it convenient to
 
 **Version:** 1.3.2 · **Platform:** Windows · **Python:** 3.14 (CI), 3.15 (optional local build)
 
+
 ## Main window
 
-<p align="center">
-  <img src="./data/main.png" alt="PowerSupplyControl main window"">
-</p>
+<div align="center">
+  <img src="./data/main.png" alt="PowerSupplyControl main window">
+</div>
+
 
 ## Main features
 
-### Instrument control
+<details><summary><b><i>Instrument control:</i></b></summary>
 
 - Connect to multiple power supplies through independent RS-232 (COM port) or Ethernet (IP address and TCP port) sessions.
 - Automatically identify supported instruments on connection and display their model, firmware and connection parameters.
@@ -32,11 +35,11 @@ It provides a single workspace for multiple instruments, making it convenient to
 - Save, recall and refresh instrument memory configurations, including last observed voltage, current limit and range. E3648A uses five shared slots and displays the selected channel's saved values. After a successful full Refresh or Auto-refresh on connect, voltage and current limit are set to 0 V and 0.1 A on all channels, with output OFF verified; saved slots are not overwritten.
 - Auto-refresh on connect is enabled by default. It is skipped when the output is already ON or protection is tripped (also when E3648A tracking/coupling is enabled). Uncheck it to list slot metadata only, without recalling stored states. Identify a physical instrument using **Say Hello** or **Say BEEP**, where supported; E3648A Say Hello requires OUTPUT OFF.
 - Configure FAST / SLOW polling and the delay between polls. Actual measurement intervals depend on communication latency and instrument response times.
-- Configure per-COM-port baud rate, framing, DTR/DSR flow control, response timeout and startup/SCPI delays in grouped **Connection**, **SCPI communication** and **State polling** settings. Added delays default to zero; saved link settings apply to new connections.
-- **Read error** reads one entry from the instrument's SCPI error queue and displays its code/message without clearing the remaining queue.
 - Choose between Light and Dark themes with persistent interface preferences.
+</details>
 
-### Output profiles
+
+<details><summary><b><i>Output profiles:</i></b></summary>
 
 - **Power Cycling:** repeat ON/OFF cycles with configurable voltage, current limit, ON/OFF times and cycle count, or run continuously until STOP.
 - **Custom Profile:** build up to 100 timed ON/OFF steps, with independent voltage and current settings for each available channel. The voltage preview highlights the currently executing step.
@@ -47,8 +50,10 @@ It provides a single workspace for multiple instruments, making it convenient to
 One physical instrument can run a profile at a time. E3648A switches both channels together; changed V/I levels require an explicit OFF step between ON levels, including across cycle boundaries. Other supported single-output instruments can use their existing live Set path. Durations are requested dwell times, not guaranteed pulse widths: actual timing includes SCPI communication, verification and instrument latency. The preview shows commanded voltage, not measured voltage. Multi-device Power Sequencing is future work.
 
 Review load and hardware protection settings before RUN. A saved profile does not include connection addresses, protection thresholds or safety confirmation, and loading it does not change the instrument output.
+</details>
 
-### Graphs and offline analysis
+
+<details><summary><b><i>Graphs and offline analysis:</i></b></summary>
 
 - Record voltage, current and calculated power independently for each instrument or channel.
 - Display any combination of the three curves with a shared time axis, synchronized cursors and time-range filters.
@@ -56,12 +61,12 @@ Review load and hardware protection settings before RUN. A saved profile does no
 - Collapse the Graphs panel without stopping acquisition or recording.
 - View protection event markers and export graphs to PNG or original measurement data to CSV.
 - Open previously saved CSV files or session recordings in **Offline recordings**. Display curves separately or together, adjust their Y-axis scales independently and inspect original samples with crosshair cursors.
-- Offline **Cursor A / Cursor B** independently snap to real measurements. The signed B−A differences include time, voltage, current and power; selections remain fixed during zoom, filtering and display-mode changes.
-- Offline **Add marker** places a labelled point on a selected signal; **Markers…** lets you rename or delete it. Labels support Unicode and are included in PNG exports. Markers are held in the current offline view, not in the CSV, and are cleared when the source changes or the viewer closes.
 
 The main window uses peak-preserving display reduction for large recordings, while offline analysis and CSV export retain the full available measurement resolution.
+</details>
 
-### Protection
+
+<details><summary><b><i>Protection:</i></b></summary>
 
 - Read and configure hardware overvoltage (OVP) and overcurrent (OCP) protection where supported by the instrument.
 - Suggest protection thresholds from output setpoints without automatically writing them to the instrument.
@@ -70,8 +75,10 @@ The main window uses peak-preserving display reduction for large recordings, whi
 - Display a latched **TRIPPED** state, record detected protection events and require an explicit reset before re-enabling the output. N5700 hardware trips must be cleared at the instrument.
 
 > **Important:** Software protection is sampled through serial or network communication; it is not an emergency stop or a guaranteed hardware shutdown mechanism. Memory Recall / Refresh, including auto-refresh on connection, may briefly energize the output. Disconnect all loads and external control wiring before recalling configurations; the final 0 V / 0.1 A setpoints cannot prevent a transient during Recall. Normal Disconnect and application exit return the instrument to LOCAL **without automatically switching its output OFF**. Always verify the instrument state and use appropriate independent hardware protection.
+</details>
 
-### Activity logging
+
+<details><summary><b><i>Activity logging:</i></b></summary>
 
 Logging is independent of graph recording. By default, the application creates or appends to a daily JSONL file in the `logs/` directory beside the EXE (or in the project root when running from source).
 
@@ -81,6 +88,7 @@ Logging is independent of graph recording. By default, the application creates o
 | **Standard** | All events plus periodic measurements, limited to at most one measurement record per second per instrument or channel. |
 
 Both logging preferences are retained between launches. Graph CSV export is separate from the JSONL activity journal and includes all recorded measurement points.
+</details>
 
 ## Supported instruments
 
@@ -93,7 +101,8 @@ Both logging preferences are retained between launches. Graph CSV export is sepa
 
 The E3645A, E3634A and N5767A were bench-tested in previous releases; E3648A was bench-tested through the 1.2 development stages including Stage 5.2. Other dual-output E364xA models are not enabled. Other listed models are included in the registry but have not been individually validated on the bench. Available ranges, memory slots and protection features depend on the model. N5700 instruments use raw TCP SCPI (default port **5025**) and are available in the normal launch mode. Hardware OVP is always active on N5700, OCP trips on CC operation when enabled, and instrument memory controls are not available for this series. UART is reserved for future support.
 
-## Technology stack
+
+<details><summary><b><i>Technology stack:</i></b></summary>
 
 | Component | Version | Purpose |
 | --- | --- | --- |
@@ -104,6 +113,8 @@ The E3645A, E3634A and N5767A were bench-tested in previous releases; E3648A was
 | pyserial | 3.5 | Serial communication |
 | Python socket | Standard library | Ethernet TCP communication |
 | PyInstaller | 6.22.3 | Standalone executable build |
+</details>
+
 
 ## Running from source
 
@@ -123,17 +134,6 @@ Launch the application:
 ```
 
 If you already have a Python 3.14 virtual environment, reuse it. Choose RS-232 or Ethernet in the connection panel, select a COM port or enter the IP address, and click **Connect**.
-
-### RS-232 adapter compatibility
-
-For E3634A with a CH348L-based USB–RS-232 adapter, the owner verified
-500 ms SCPI command delay (250 ms did not work), 800 ms port settle,
-500 ms remote settle, 10 s response timeout, 9600 8N2, with DTR/DSR
-disabled. These are setup-specific settings, not model-wide defaults.
-For other adapters, retain the normal zero added delays if communication is
-stable. Longer delays increase actual polling and software-protection latency.
-The diagnostic scripts in `examples/` can help isolate connection and Refresh
-issues; Refresh requires unloaded outputs and disconnected external wiring.
 
 ### Demo mode
 
@@ -160,7 +160,6 @@ dist/PowerSupplyControl.exe
 
 The target computer does not need Python installed. Use a writable application directory for daily logging and local profiles, and install the appropriate USB-to-serial adapter driver if required.
 
-The project also includes a GitLab CI configuration for automated tests, Windows EXE builds and a packaged application smoke test with simulated single-output RS-232, dual-output RS-232 and Ethernet instruments.
 
 ## Version history
 

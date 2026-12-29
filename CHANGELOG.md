@@ -5,6 +5,139 @@ All notable changes to **PowerSupplyControl** are documented in this file.
 Public releases use Semantic Versioning (MAJOR.MINOR.PATCH). The stage numbers
 below identify internal development milestones, not public release versions.
 
+## [1.4.0] — 2026-12-27
+
+- Enable Power Sequencing on normal protected RS-232 and Ethernet sessions,
+  with explicit load/protection confirmation and fresh preflight. Preserve
+  runtime reservations, verified command path, STOP and per-instrument OFF
+  reporting. DEMO stays isolated.
+- Define multi-instrument and shared-output sequences, timed steps, WAIT CV,
+  WAIT USER / Next step, finite and continuous execution, portable JSON
+  scenarios and explicit logical-source mapping.
+- Capture all participating channels independently and display overlaid
+  V/I/P in Offline recordings after a recorded run. Export/reopen a complete
+  sequence as one CSV, with source identities, colors, ON/OFF/fault events and
+  user annotations. Ordinary CSVs also support persistent user markers.
+- Add normal-mode GUI regressions with simulated transports and extend the
+  frozen executable smoke test to cover a multi-instrument CSV round trip.
+- Set the application and Windows resource version to 1.4.0. The Windows
+  build uses Python 3.14 in CI and supports 3.15 locally with compatible
+  packages. Bench acceptance is pending; precise-timer warning remains open.
+
+## [1.4.0-dev.11] — Development Stage 8
+
+- Export a complete Power Sequencing recording as one versioned CSV: sources,
+  colors, original samples and segments, ON/OFF and protection events,
+  run timing/status and user markers.
+- Offline recordings automatically detects and opens group or ordinary CSVs.
+  User markers can be added, edited, deleted and saved for either format.
+- Preserve old single-source CSV headers when no user markers are present.
+  Exports retain all original data irrespective of visibility, zoom or filters.
+  Imported files are not changed until an explicit save; a copy is suggested.
+- Validate marker anchors and group references; write CSV atomically.
+- Power Sequencing editor and instrument control unchanged; DEMO-only
+  execution remains in effect. Precise-timer warning remains open.
+
+## [1.4.0-dev.10] — Revised Development Stage 7
+
+- Based on the approved dev.8 after rolling back the original dev.9.
+- Leave the Power Sequencing editor and requested-voltage preview unchanged.
+- Add completed Sequence entries to Offline recordings: overlay measured
+  V/I/P for every participating source, using the common PC-time axis.
+  Both Separate graphs and Combined graph retain the source colors.
+- Capture real samples independently of earlier/manual recordings, through
+  WAIT USER and cleanup; retain each completed recorded run in memory.
+  No extra instrument commands or explicit acquisition timers.
+- Source visibility, compact source-colored ON/OFF and fault events,
+  original-sample cursors A/B for the selected source, time filters, labelled
+  user annotations, and PNG export. Existing ordinary graphs/CSV unchanged.
+- Shared CSV and persistent annotations deferred to Stage 8. Precise-timer
+  warning remains open; sequencing execution still restricted to DEMO.
+
+## [1.4.0-dev.8] — Development Stage 6.2
+
+- Fix recursive row selection in the Power Sequencing editor: one
+  guarded selection-model update, and guards for reentrant focus,
+  selection refresh and wheel forwarding. Preserve row highlighting and
+  wheel scrolling. No changes to device control or graph storage.
+- Add a Qt regression test injecting a nested FocusIn event during a
+  current-cell change. Windows verification of the reported precise
+  timer warning is still pending.
+
+## [1.4.0-dev.7] — Development Stage 6.1
+
+- Keep only verified ON/OFF events and faults on sequence graphs; normal
+  cleanup adds no redundant marker if all outputs were already confirmed OFF.
+  All sequence steps remain in the activity journal.
+- Short labels, green ON, blue OFF, red faults; labels on the first visible
+  graph only, with collision avoidance and complete tooltips. Previously
+  saved Stage 6 CSVs hide nonessential sequence markers on display.
+- Round-trip protection events in CSV, including original measured sample
+  (if available) and OFF verification. Retain the old seven-column
+  measurement format and Stage 6 nine-column sequence format.
+- No change to SCPI operations, polling, manual annotations or sequence
+  execution permissions.
+
+## [1.4.0-dev.6] — Development Stage 6
+
+- Power Sequencing Record graphs: automatically record every participating
+  channel from successful preflight through final OFF verification, including
+  WAIT USER. Preserve manually running recordings and existing points.
+- Shared UTC sequence markers on participating graphs, including confirmed
+  commands, waits, manual advancement, cycles and terminal status.
+- Save and reopen sequence markers with measurement CSV; retain support for
+  legacy measurement-only CSV. Activity journal records sequence run IDs,
+  step details and final verification results.
+- Persist Record graphs in portable scenario schema v2; load legacy v1
+  scenarios with recording enabled. Execution remains DEMO-only.
+
+## [1.4.0-dev.5] — Development Stage 5
+
+- Save and load versioned JSON power sequences using logical source names.
+  Files do not contain runtime session IDs, connection addresses, device
+  identities, hardware protection policies or prior RUN authorization.
+- Explicit one-to-one mapping to compatible connected instruments, with
+  checks for channel layout, current range, known protection and complete
+  sequence transitions. No automatic binding, device writes or clamping.
+- Role names and current instruments displayed together; loaded file name
+  and edited state shown in window title. Atomic saving, interactive example
+  and regression tests. Power Sequencing execution remains DEMO-only.
+
+## [1.4.0-dev.4] — Development Stage 4
+
+- Table wheel events scroll the table rather than changing closed device/action selectors or numeric values.
+- WAIT USER and Next step: an explicit, indefinite, supervised pause with no
+  instrument commands, released only by the user or stopped by STOP or a fault.
+- Manual waits cannot be queued or used to skip timed waits, CV checks or
+  verified actions. Active row and step-index preview show manual waits.
+- Finite and continuous plans supported. DEMO-only execution remains in effect.
+
+## [1.4.0-dev.3] — Development Stage 3
+
+- Compact sequence table (1 pt smaller font, 24 px rows).
+- DEMO-only sequence RUN/STOP, immutable runtime bindings, live step shading
+  and cycle progress, per-instrument final OFF result.
+- Reserve participating physical devices; keep unrelated devices available.
+  Main power button routes STOP to the owning sequence; orderly close waits
+  for both profile and sequence shutdown.
+- Sequence graph recording and portable sequence files remain future stages.
+
+## [1.4.0-dev.2] — Development Stage 2
+
+- Non-modal Power Sequencing editor with runtime session/channel selection,
+  editable steps, cycle count, cached validation and stacked voltage preview.
+- Retain unavailable targets without implicit rebinding on reconnect.
+- Demo example and adaptive main toolbar; RUN remains disabled in Stage 2.
+
+## [1.4.0-dev.1] — Development Stage 1
+
+- Extend the existing sequence coordinator with global WAIT and time-bounded
+  WAIT CV steps; optional CV wait targets a channel or all channels of an instrument.
+- Multi-session reservation, whole-plan read-only validation and independently
+  initiated, verified OFF attempts across participating sessions.
+- Isolated multi-instrument CLI demonstration and regression coverage.
+- No Power Sequencing GUI or hardware validation yet.
+
 ## [1.3.2] - 2026-12-23
 
 ### Added

@@ -29,6 +29,7 @@ from .demo_n5700 import DemoN5700Transport
 from ..transport.serial_transport import SerialSettings, list_ports
 from .plot import GraphPanel, ArchiveDialog
 from .output_profiles import OutputProfilesDialog
+from .power_sequencing import PowerSequencingDialog
 from .theme import set_property, apply_theme, current_theme
 from .widgets import (CONFIG_ROLE, DEVICE_ROLE, TRIP_ROLE, ALIAS_ROLE, CHANNEL_ID_ROLE, CHANNEL_DATA_ROLE, GROUP_HEADER_ROLE, ConfigurationCombo, DeviceCardDelegate,
                       ElidedLabel, MetricLabel, OutputIndicator, PowerButton, compact_button, action_icon)
@@ -253,6 +254,48 @@ class ConnectionCard(QFrame):
             self.cancel.show()
 
 
+class AdaptiveTitleBar(QWidget):
+    """Keep all toolbar actions visible without increasing the window's
+    minimum width. Reflow the three button groups onto two rows if needed.
+    """
+    def __init__(self, title, tools, status, parent=None):
+        super().__init__(parent)
+        self.title, self.tools, self.status = title, tools, status
+        self.grid = QGridLayout(self)
+        self.grid.setContentsMargins(0, 0, 0, 0)
+        self.grid.setHorizontalSpacing(10)
+        self.grid.setVerticalSpacing(5)
+        self.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        self._wide = None
+        self._reflow(False)
+
+    def _reflow(self, wide):
+        if wide == self._wide:
+            return
+        self._wide = wide
+        for w in (self.title, self.tools, self.status):
+            self.grid.removeWidget(w)
+        self.grid.setColumnStretch(0, 0)
+        self.grid.setColumnStretch(1, 1)
+        self.grid.setColumnStretch(2, 0)
+        self.grid.addWidget(self.title, 0, 0, alignment=Qt.AlignmentFlag.AlignLeft)
+        if wide:
+            self.grid.addWidget(self.tools, 0, 1, alignment=Qt.AlignmentFlag.AlignLeft)
+            self.grid.addWidget(self.status, 0, 2, alignment=Qt.AlignmentFlag.AlignRight)
+        else:
+            self.grid.addWidget(self.status, 0, 1, 1, 2, Qt.AlignmentFlag.AlignRight)
+            self.grid.addWidget(self.tools, 1, 0, 1, 3, Qt.AlignmentFlag.AlignLeft)
+        self.updateGeometry()
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        required = sum(w.sizeHint().width() for w in (self.title,self.tools,self.status)) + 20
+        self._reflow(self.width() >= required)
+
+    def minimumSizeHint(self):
+        return QSize(0, super().minimumSizeHint().height())
+
+
 class MainWindow(QMainWindow):
     """An asynchronous GUI; all Qt widget changes happen on the main thread."""
 
@@ -309,8 +352,10 @@ class MainWindow(QMainWindow):
         self._memory_key = None
         self._presentation_profile = None
         self._archives = {}
+        self._sequence_archives = []
         self._archive_dialog = None
         self._profile_dialog = None
+        self._sequence_dialog = None
         self._profile_close_pending = False
         self._pending = {}
         self._tasks = {}
@@ -352,34 +397,43 @@ class MainWindow(QMainWindow):
         top = QVBoxLayout(toolbar)
         top.setContentsMargins(18, 12, 18, 11)
         top.setSpacing(9)
-        title_row = QHBoxLayout()
+        title_group = QWidget()
+        title_row = QHBoxLayout(title_group)
+        title_row.setContentsMargins(0, 0, 0, 0)
         title_row.addWidget(label("Power Supply Control", "appTitle"))
         if self.demo:
             demo_label = label("DEMO", "warning")
             demo_label.setToolTip("Simulated instruments only")
             title_row.addWidget(demo_label)
-        title_row.addSpacing(12)
+        tool_group = QWidget()
+        tools_row = QHBoxLayout(tool_group)
+        tools_row.setContentsMargins(0, 0, 0, 0)
         self.archives_button = button("Offline recordings", self.open_archives)
         self.archives_button.setAccessibleDescription("Review disconnected recordings or open a measurement CSV.")
-        title_row.addWidget(self.archives_button)
+        tools_row.addWidget(self.archives_button)
         self.profiles_button = button("Output profiles", self.open_profiles)
-        title_row.addWidget(self.profiles_button)
-        title_row.addStretch()
+        tools_row.addWidget(self.profiles_button)
+        self.sequencing_button = button("Power Sequencing", self.open_sequencing)
+        tools_row.addWidget(self.sequencing_button)
+        status_group = QWidget()
+        status_row = QHBoxLayout(status_group)
+        status_row.setContentsMargins(0, 0, 0, 0)
         self.auto_refresh = QCheckBox("Auto-refresh on connect")
         self.auto_refresh.setChecked(True)
         self.auto_refresh.setToolTip("Enabled by default. Skipped when output is ON or protection is tripped. Before each Connect, verify that the selected instrument "
                                      "has NO load or external relay/trigger wiring (on ALL channels). Recall may briefly energize outputs. "
                                      "After successful scan: 0 V / 0.1 A on all channels, output OFF. Uncheck to connect without recalls.")
-        title_row.addWidget(self.auto_refresh)
+        status_row.addWidget(self.auto_refresh)
         self.auto_refresh_warning = label("⚠", "warning")
         self.auto_refresh_warning.setToolTip(self.auto_refresh.toolTip())
-        title_row.addWidget(self.auto_refresh_warning)
+        status_row.addWidget(self.auto_refresh_warning)
         self.auto_refresh.toggled.connect(lambda checked: self.auto_refresh_warning.setVisible(
             checked and self.connection_interface == ConnectionInterface.RS232))
-        title_row.addSpacing(12)
+        status_row.addSpacing(12)
         self.connection_count = label("0 devices connected", "muted")
-        title_row.addWidget(self.connection_count)
-        top.addLayout(title_row)
+        status_row.addWidget(self.connection_count)
+        self.title_bar = AdaptiveTitleBar(title_group, tool_group, status_group, toolbar)
+        top.addWidget(self.title_bar)
         actions = QHBoxLayout()
         self.interface_selector = QComboBox()
         self.interface_selector.setObjectName("interfaceSelector")
@@ -1110,12 +1164,14 @@ class MainWindow(QMainWindow):
         self._update_action_icons()
         if self._profile_dialog is not None:
             self._profile_dialog.apply_theme()
+        if self._sequence_dialog is not None:
+            self._sequence_dialog.apply_theme()
         if self.power_button._appearance:
             text, kind, _ = self.power_button._appearance
             self.power_button.update_appearance(text, kind)
         self.plot.apply_theme()
         if self._archive_dialog is not None:
-            self._archive_dialog.panel.apply_theme()
+            self._archive_dialog.apply_theme()
         self.output_badge.update()
         self.devices.viewport().update()
         self.memory_slot.update()
@@ -1388,7 +1444,7 @@ class MainWindow(QMainWindow):
     def disconnect_port(self, port):
         try:
             if self._profile_owns(self.manager.get(port)):
-                raise ValueError("Stop the output profile before disconnecting this instrument.")
+                raise ValueError("Stop the running profile or sequence before disconnecting this instrument.")
             self.manager.disconnect(port)
             self._notify(f"{port}: disconnect requested; output is not automatically disabled.")
             self.tick()
@@ -1781,7 +1837,20 @@ class MainWindow(QMainWindow):
     def _profile_owns(self, session):
         owner = getattr(session, "physical_session", session)
         return owner is not None and (getattr(owner, "profile_reserved", False)
-            or (self._profile_dialog is not None and self._profile_dialog.owns(owner)))
+            or (self._profile_dialog is not None and self._profile_dialog.owns(owner))
+            or self._sequence_owns(owner))
+
+    def _sequence_owns(self, session):
+        return bool(self._sequence_dialog is not None and self._sequence_dialog.owns(session))
+
+    def _sequence_blocked(self, owner):
+        return (self._closing or self._profile_close_pending
+                or owner.snapshot.port in self._pending
+                or (self._profile_dialog is not None and self._profile_dialog.owns(owner)))
+
+    def _sequence_changed(self):
+        self._update_controls()
+        self._update_disconnect_button()
 
     def _on_profile_start(self, owner):
         # A profile can energize the load even if an entire short cycle falls
@@ -1797,8 +1866,24 @@ class MainWindow(QMainWindow):
             return
         if self._profile_dialog is None:
             self._profile_dialog = OutputProfilesDialog(self, self.manager, self._notify,
-                                                         on_start=self._on_profile_start)
+                                                         on_start=self._on_profile_start,
+                                                         blocked=lambda owner: self._closing or self._profile_close_pending or self._sequence_owns(owner))
         self._profile_dialog.show_for(self._session())
+
+    def open_sequencing(self):
+        if self._closing or self._profile_close_pending:
+            return
+        if self._sequence_dialog is None:
+            self._sequence_dialog = PowerSequencingDialog(self, self.manager, demo=self.demo,
+                on_start=self._on_profile_start, on_change=self._sequence_changed,
+                notify=self._notify, blocked=self._sequence_blocked,
+                on_recording=self._archive_sequence)
+        self._sequence_dialog.show_for()
+
+    def _archive_sequence(self, recording):
+        self._sequence_archives.append(recording)
+        if self._archive_dialog is not None and self._archive_dialog.isVisible():
+            self._archive_dialog.set_sequence_entries(self._sequence_archives)
 
     def open_archives(self):
         entries = [value for session, value in self._archives.items() if session.recording.status()[1] or session.recording.event_count()]
@@ -1812,7 +1897,7 @@ class MainWindow(QMainWindow):
                         entries.append((view, snapshot.identity.model, snapshot.port + suffix))
         if self._archive_dialog is None:
             self._archive_dialog = ArchiveDialog(self, notify=self._notify)
-        self._archive_dialog.set_entries(entries)
+        self._archive_dialog.set_entries(entries, self._sequence_archives)
         self._archive_dialog.show()
         self._archive_dialog.raise_()
         self._archive_dialog.activateWindow()
@@ -1897,12 +1982,15 @@ class MainWindow(QMainWindow):
         self._populate_ports()
         self._render_selected()
         self._update_log_status()
-        if self._profile_close_pending and self._profile_dialog is not None and not self._profile_dialog.active:
-            self._profile_dialog.tick()
+        if self._profile_close_pending and not self._runs_active():
             self._profile_close_pending = False
-            result = self._profile_dialog.last_result
-            if result and result.off_results and not result.off_verified:
-                self._notify("Output profile: OUTPUT OFF NOT VERIFIED. Check physical output before closing.", True)
+            dialogs = (self._profile_dialog, self._sequence_dialog)
+            for dialog in dialogs:
+                if dialog is not None:
+                    dialog.tick()
+            results = [d.last_result for d in dialogs if d is not None]
+            if any(r and r.off_results and not r.off_verified for r in results):
+                self._notify("OUTPUT OFF NOT VERIFIED. Check physical output before closing.", True)
             else:
                 QTimer.singleShot(0, self.close)
         if (self._closing and self._ethernet_future is None
@@ -2219,11 +2307,14 @@ class MainWindow(QMainWindow):
             # All manual control actions are locked, but STOP remains
             # reachable right from the selected device's existing power button.
             self._displayed_output_action = False
-            self.power_button.update_appearance("STOP PROFILE", "busy")
-            self.power_button.setText("STOP PROFILE")
-            self.power_button.setAccessibleName("Stop output profile")
-            self.power_button.setEnabled(bool(self._profile_dialog and self._profile_dialog.active
-                                             and not self._closing))
+            sequence_owned = self._sequence_owns(session)
+            text = "STOP SEQUENCE" if sequence_owned else "STOP PROFILE"
+            self.power_button.update_appearance(text, "busy")
+            self.power_button.setText(text)
+            self.power_button.setAccessibleName("Stop power sequence" if sequence_owned else "Stop output profile")
+            self.power_button.setEnabled(bool(not self._closing and (
+                (sequence_owned and not self._sequence_dialog.stopping)
+                or (not sequence_owned and self._profile_dialog and self._profile_dialog.owns(session)))))
             self.disconnect_button.setEnabled(False)
 
     def _require(self, *, off=False, clean=False, usable=True):
@@ -2231,7 +2322,7 @@ class MainWindow(QMainWindow):
         if self._closing or session is None:
             raise ValueError("No active device selected.")
         if self._profile_owns(session):
-            raise ValueError("Output profile owns this instrument. Stop the profile first.")
+            raise ValueError("An output profile or power sequence owns this instrument. Stop it first.")
         s = session.snapshot
         if s.status != SessionStatus.READY or s.operation is not None or s.port in self._pending:
             raise ValueError("Selected device is not idle and READY.")
@@ -2307,10 +2398,12 @@ class MainWindow(QMainWindow):
 
     def change_output(self, enabled):
         if self._profile_owns(self._session()):
-            if not enabled and self._profile_dialog is not None:
+            if not enabled and self._sequence_owns(self._session()):
+                self._sequence_dialog.request_stop()
+            elif not enabled and self._profile_dialog is not None and self._profile_dialog.owns(self._session()):
                 self._profile_dialog.request_stop()
             else:
-                self._notify("Output profile owns this instrument. Stop the profile first.", True)
+                self._notify("An output profile or power sequence owns this instrument. Stop it first.", True)
             return
         try:
             session, s = self._require(off=enabled, clean=enabled, usable=enabled)
@@ -2483,18 +2576,29 @@ class MainWindow(QMainWindow):
         self.controls_layout.setDirection(QBoxLayout.Direction.LeftToRight if fits
                                           else QBoxLayout.Direction.TopToBottom)
 
+    def _runs_active(self):
+        return any(d is not None and d.active for d in (self._profile_dialog, self._sequence_dialog))
+
+    def _stop_runs(self):
+        for dialog in (self._profile_dialog, self._sequence_dialog):
+            if dialog is not None:
+                dialog.request_stop()
+
     def request_app_quit(self):
-        if self._profile_dialog is not None and self._profile_dialog.active:
-            self._profile_dialog.request_stop()
+        if self._runs_active():
+            self._stop_runs()
         else:
             self.manager.request_close()
 
     def finish_app_quit(self):
-        # Called after app.exec() returns, not from a GUI timer or button.
-        if self._profile_dialog is not None:
-            result = self._profile_dialog.stop_and_wait()
-            if result is not None and result.off_results and not result.off_verified:
-                print("Output profile: OUTPUT OFF NOT VERIFIED. Check physical output.", file=sys.stderr)
+        # Stop both coordinators before waiting; never disconnect their sessions
+        # until pending I/O and final OFF attempts have settled.
+        self._stop_runs()
+        for dialog in (self._profile_dialog, self._sequence_dialog):
+            if dialog is not None:
+                result = dialog.stop_and_wait()
+                if result is not None and result.off_results and not result.off_verified:
+                    print("OUTPUT OFF NOT VERIFIED. Check physical output.", file=sys.stderr)
         self.manager.close()
 
     def _dispose_graphs(self):
@@ -2504,6 +2608,8 @@ class MainWindow(QMainWindow):
             self._archive_dialog.dispose()
         if self._profile_dialog is not None:
             self._profile_dialog._tick_timer.stop()
+        if self._sequence_dialog is not None:
+            self._sequence_dialog._timer.stop()
 
     def closeEvent(self, event):
         if self._shutdown_complete:
@@ -2513,12 +2619,12 @@ class MainWindow(QMainWindow):
         if self._closing:
             event.ignore()
             return
-        if self._profile_dialog is not None and self._profile_dialog.active:
-            # Do not disconnect the active physical session until the profile
-            # has settled in-flight work and attempted verified shutdown.
+        if self._runs_active():
+            # Do not disconnect participating sessions until both coordinators
+            # have settled in-flight work and attempted verified shutdown.
             self._profile_close_pending = True
-            self._profile_dialog.request_stop()
-            self._notify("Stopping output profile before closing...")
+            self._stop_runs()
+            self._notify("Stopping output profiles and sequences before closing...")
             event.ignore()
             return
         active = (self._ethernet_future is not None or self.manager.activity_log.alive
@@ -2530,11 +2636,13 @@ class MainWindow(QMainWindow):
             self._archive_dialog.close()
         if self._profile_dialog is not None:
             self._profile_dialog.close()
+        if self._sequence_dialog is not None:
+            self._sequence_dialog.close()
         self.port_timer.stop()
         self.manager.request_close()
         for widget in (self.interface_selector, self.ports, self.ethernet_host, self.ethernet_port,
                        self.connect_button, self.ethernet_connect_button, self.refresh_button,
-                       self.disconnect_button, self.settings_button, self.auto_refresh, self.devices, self.appearance, self.log_checkbox, self.events_only_checkbox, self.archives_button, self.profiles_button):
+                       self.disconnect_button, self.settings_button, self.auto_refresh, self.devices, self.appearance, self.log_checkbox, self.events_only_checkbox, self.archives_button, self.profiles_button, self.sequencing_button):
             widget.setEnabled(False)
         self._update_controls()
         self._notify("Closing sessions. Waiting for active operations and connection cleanup...")

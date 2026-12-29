@@ -94,6 +94,16 @@ def validate_transitions(plan: Plan, channels, *, allow_live: bool):
     if plan.repeats is None or plan.repeats > 1:
         sequence += plan.steps
     for step in sequence:
+        if step.action in (Action.WAIT, Action.WAIT_USER):
+            continue
+        if step.target.instrument != group.instrument:
+            raise ValueError("Unexpected physical instrument.")
+        if step.action == Action.WAIT_CV:
+            if not enabled:
+                raise ValueError("WAIT CV requires OUTPUT ON.")
+            if step.target.channel is not None and step.target.channel not in channels:
+                raise ValueError(f"{step.target}: unknown channel.")
+            continue
         if step.action == Action.SET_VI:
             key = step.target.channel
             if key not in channels:

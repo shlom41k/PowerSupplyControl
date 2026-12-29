@@ -37,9 +37,11 @@ def build_metadata():
 
 
 def windows_version_resource(path, commit, date):
-    if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", VERSION):
-        raise ValueError("Release version must have three numeric components.")
-    version_tuple = (*map(int, VERSION.split(".")), 0)
+    match = re.fullmatch(r"([0-9]+)\.([0-9]+)\.([0-9]+)(?:-(dev|rc)\.([1-9][0-9]*))?", VERSION)
+    if match is None:
+        raise ValueError("Expected major.minor.patch or major.minor.patch-dev.N / -rc.N.")
+    version_tuple = (*map(int, match.groups()[:3]), 0)
+    prerelease_flag = "0x2" if match.group(4) else "0x0"
     if any(not 0 <= value <= 65535 for value in version_tuple):
         raise ValueError("Windows version components must fit in 16 bits.")
     values = {
@@ -54,7 +56,7 @@ def windows_version_resource(path, commit, date):
     strings = ",\n          ".join(f"StringStruct({key!r}, {value!r})" for key, value in values.items())
     resource = f"""VSVersionInfo(
     ffi=FixedFileInfo(filevers={version_tuple!r}, prodvers={version_tuple!r},
-                      mask=0x3f, flags=0x0, OS=0x40004, fileType=0x1,
+                      mask=0x3f, flags={prerelease_flag}, OS=0x40004, fileType=0x1,
                       subtype=0x0, date=(0, 0)),
     kids=[
       StringFileInfo([StringTable('040904B0', [

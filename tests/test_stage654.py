@@ -57,9 +57,9 @@ class RecordingStorageTests(unittest.TestCase):
             export_csv(r.view(), path, model="E3645A", port="COM35")
             with path.open(encoding="utf-8-sig") as f:
                 rows = list(csv.reader(f, delimiter=";"))
-            self.assertEqual(len(rows), 2)
-            self.assertEqual(len(rows[1]), 7)
-            self.assertNotIn("CC TIMEOUT", path.read_text(encoding="utf-8-sig"))
+            self.assertEqual(len(rows), 3)
+            self.assertEqual(len(rows[1]), 11)
+            self.assertIn("CC TIMEOUT", path.read_text(encoding="utf-8-sig"))
         r.clear()
         r.start()
         next_event = r.add_event(1760000002, "OVP")
@@ -282,7 +282,30 @@ class LongGraphTests(unittest.TestCase):
         self.assertEqual(self.panel._view[1], ts+.05)
         self.assertEqual(self.panel._filtered_count, 1)
 
-    def test_events_toggle_clear_and_archive_no_csv_markers(self):
+    def test_sequence_marker_on_live_and_reopened_csv(self):
+        generation,_=self.r.begin_sequence_capture(auto_start=True)
+        ts=1760000000.
+        self.r.append(ts,1,.1)
+        self.r.sequence_marker(generation,ts+.05,"SEQ abc · WAIT USER")
+        self.r.sequence_marker(generation,ts+.1,"SEQ abc · C1 S2 · OUTPUT ON confirmed")
+        self.r.stop_sequence_capture(generation)
+        self.panel.mode.setCurrentIndex(self.panel.mode.findData("all"))
+        self.panel.refresh(force=True)
+        self.assertEqual(len(self.panel._event_items),1)
+        self.assertIn("OUTPUT ON confirmed",self.panel._event_items[0][1].toolTip())
+        self.assertEqual(self.panel._event_items[0][1].label.format,"ON")
+        self.assertNotIn("verification pending",self.panel._event_items[0][1].toolTip())
+        with TemporaryDirectory() as folder:
+            path=Path(folder)/"sequence.csv"
+            export_csv(self.r.view(),path,model="E3645A",port="COM35")
+            archive=GraphPanel(archive=True)
+            self.addCleanup(self.close,archive)
+            archive.bind_file(load_csv(path))
+            self.assertEqual(len(archive.events),1)
+            self.assertEqual(archive.events[0].kind,"sequence")
+            self.assertEqual(len(archive._event_items),1)
+
+    def test_events_toggle_clear_and_archive_protection_markers(self):
         self.r.start()
         self.r.append(1760000000, 12, .1)
         p = self.panel

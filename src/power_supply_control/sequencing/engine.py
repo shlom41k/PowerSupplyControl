@@ -1,8 +1,7 @@
 """Background sequence coordinator. No Qt, transport or SCPI dependencies.
 
-Stage 1 ships only a simulated Backend. A real-session adapter must reserve
-participating instruments exclusively, retain existing protections, perform
-bounded verified operations and cancel/drain pending ON commands before OFF.
+The backend owns reservations and verified I/O. Waits are coordinated here
+so every participant is checked throughout a delay or regulation wait.
 """
 from concurrent.futures import Future
 from dataclasses import dataclass, replace
@@ -53,6 +52,7 @@ class Lease(Protocol):
     """
     def apply(self, step: Step, stop: Event) -> Confirmation: ...
     def check_health(self) -> None: ...
+    def cv_ready(self, target: Target) -> bool: ...
     def force_off(self) -> tuple[OffResult, ...]: ...
     def release(self) -> None: ...
 
@@ -68,6 +68,7 @@ class Phase(StrEnum):
     IDLE = "IDLE"
     PREPARING = "PREPARING"
     RUNNING = "RUNNING"
+    WAITING_USER = "WAITING FOR USER"
     STOPPING = "STOPPING"
     COMPLETED = "COMPLETED"
     STOPPED = "STOPPED"
@@ -112,6 +113,7 @@ class SequenceEngine:
         self._wait = wait or (lambda stop, seconds: stop.wait(seconds))
         self._lock = RLock()
         self._stop = Event()
+        self._advance = Event()
         self._progress = Progress()
         self._active = False
         self._start_time = 0.0
@@ -131,6 +133,7 @@ class SequenceEngine:
                 raise RuntimeError("A sequence is already running.")
             self._active = True
             self._stop = Event()
+            self._advance = Event()
             self._start_time = self._clock()
             self._progress = Progress(phase=Phase.PREPARING, total_cycles=plan.repeats)
             result = Future()
@@ -148,9 +151,28 @@ class SequenceEngine:
 
     def request_stop(self) -> bool:
         with self._lock:
-            if not self._active or self._progress.phase not in (Phase.PREPARING, Phase.RUNNING):
+            if not self._active or self._progress.phase not in (Phase.PREPARING, Phase.RUNNING, Phase.WAITING_USER):
                 return False
             self._stop.set()
+            self._advance.set()  # wake an indefinite manual wait immediately
+            return True
+
+    def request_next_step(self, completed_cycles: int, step_number: int) -> bool:
+        """Consume one explicit WAIT USER at the cycle/row displayed to the caller.
+
+        No early, repeated or stale click can be queued for the next wait.
+        Timed dwell, CV checks and already dispatched commands cannot be skipped.
+        """
+        with self._lock:
+            p = self._progress
+            if (not self._active or self._stop.is_set()
+                    or p.phase != Phase.WAITING_USER
+                    or (p.completed_cycles, p.step_number) != (completed_cycles, step_number)
+                    or self._advance.is_set()):
+                return False
+            # Close the acceptance window before waking the coordinator.
+            self._progress = replace(p, phase=Phase.RUNNING)
+            self._advance.set()
             return True
 
     def _publish(self, event=None, **changes):
@@ -181,10 +203,51 @@ class SequenceEngine:
                 return
             self._wait(self._stop, min(remaining, 0.05))
 
+    def _wait_for_user(self, lease):
+        # Open a new, non-queued acceptance window. STOP wins even if it
+        # arrives concurrently with Continue or between two manual waits.
+        with self._lock:
+            if self._stop.is_set():
+                raise _Stopped()
+            self._advance.clear()
+        self._publish("waiting_for_user", phase=Phase.WAITING_USER)
+        while True:
+            self._check(lease)
+            if self._advance.is_set():
+                self._check(lease)
+                self._publish("step_confirmed", phase=Phase.RUNNING)
+                return
+            # Device polling stays active; health is checked throughout the
+            # hold. Either Next step or STOP wakes this event immediately.
+            self._wait(self._advance, 0.05)
+
     def _step(self, lease, step, number):
         self._check(lease)
         self._publish("step_started", step=step, step_number=number)
         self._check(lease)
+        if step.action == Action.WAIT:
+            self._dwell(lease, step.duration_s)
+            self._publish("step_confirmed")
+            return
+        if step.action == Action.WAIT_USER:
+            self._wait_for_user(lease)
+            return
+        if step.action == Action.WAIT_CV:
+            deadline = self._clock() + step.timeout_s
+            while True:
+                self._check(lease)
+                # Backends inspect verified, current observations without I/O.
+                if lease.cv_ready(step.target) is True:
+                    self._check(lease)
+                    if self._clock() > deadline:
+                        raise SequenceFault(f"{step.target}: WAIT CV timeout.")
+                    self._publish("step_confirmed")
+                    self._dwell(lease, step.duration_s)
+                    return
+                remaining = deadline - self._clock()
+                if remaining <= 0:
+                    raise SequenceFault(f"{step.target}: WAIT CV timeout.")
+                self._wait(self._stop, min(remaining, 0.05))
         receipt = lease.apply(step, self._stop)
         if self._stop.is_set():
             raise _Stopped()

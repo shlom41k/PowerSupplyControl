@@ -90,10 +90,11 @@ class CyclePreview(QWidget):
 
 
 class OutputProfilesDialog(QDialog):
-    def __init__(self, parent, manager, notify, on_start=None):
+    def __init__(self, parent, manager, notify, on_start=None, blocked=None):
         super().__init__(parent)
         self.manager, self.notify = manager, notify
         self.on_start = on_start
+        self.blocked = blocked
         self.setWindowTitle("Output profiles — Power Cycling")
         self._run_name = "Power Cycling"
         self._run_steps = ()
@@ -581,7 +582,7 @@ class OutputProfilesDialog(QDialog):
 
     def _ready(self):
         s = self._session
-        if s is None or s.profile_reserved or not s.alive:
+        if s is None or s.profile_reserved or not s.alive or (self.blocked and self.blocked(s)):
             return False
         views = s.channel_views or (s,)
         if len(views) != len(self._fields):

@@ -51,9 +51,45 @@ def smoke_test(app):
             deadline = monotonic() + 15
             result = 1
             timer = QTimer(window)
+            sequence = None
+            sequence_path = root / "smoke-sequence.csv"
+
+            def finish(code):
+                nonlocal result
+                result = code
+                timer.stop()
+                window.close()
 
             def check():
-                nonlocal result
+                nonlocal deadline, sequence
+                if sequence is not None:
+                    if sequence.last_result is None:
+                        if monotonic() >= deadline:
+                            finish(1)
+                        return
+                    try:
+                        from power_supply_control.sequencing import Phase
+                        from power_supply_control.sequence_csv import export_sequence_csv
+                        from power_supply_control.csv_recording import load_offline_csv
+                        p = sequence.last_result
+                        if p.phase != Phase.COMPLETED or not p.off_verified:
+                            raise RuntimeError(f"Packaged sequence failed: {p.error}")
+                        if len(window._sequence_archives) != 1:
+                            raise RuntimeError("Packaged sequence recording missing.")
+                        recording = window._sequence_archives[0]
+                        if len(recording.series) != 4 or not recording.count:
+                            raise RuntimeError("Packaged sequence did not record all channels.")
+                        export_sequence_csv(recording, sequence_path)
+                        reopened = load_offline_csv(sequence_path).archive
+                        if (reopened.run_id != recording.run_id or reopened.count != recording.count
+                                or tuple(s.key for s in reopened.series) != tuple(s.key for s in recording.series)
+                                or len(reopened.markers) != len(recording.markers)):
+                            raise RuntimeError("Packaged sequence CSV round trip failed.")
+                        finish(0)
+                    except Exception:
+                        traceback.print_exc()
+                        finish(1)
+                    return
                 snapshot = session.snapshot
                 network = lan.snapshot
                 channels = dual.channel_views
@@ -70,7 +106,9 @@ def smoke_test(app):
                                       for view in channels))
                 rows = set(window._device_rows)
                 if (snapshot.status == SessionStatus.READY and snapshot.samples >= 2
+                        and not snapshot.verification_pending and snapshot.operation is None
                         and network.status == SessionStatus.READY and network.samples >= 2
+                        and not network.verification_pending and network.operation is None
                         and dual_ready
                         and len(window._device_ports) == 3
                         and {(DEMO_DUAL_PORT, None, True),
@@ -96,19 +134,29 @@ def smoke_test(app):
                                 or session.snapshot.state.output_enabled):
                             raise RuntimeError("Packaged output profile round trip failed.")
                         dialog.close()
-                        result = 0
+                        # Exercise the new coordinator and shared CSV in the
+                        # frozen app, on exactly the three simulated sessions.
+                        window.open_sequencing()
+                        sequence = window._sequence_dialog
+                        sequence.example.click()
+                        sequence.record.setChecked(True)
+                        sequence.confirm.setChecked(True)
+                        if not sequence.run.isEnabled():
+                            raise RuntimeError(f"Packaged sequence not ready: {sequence.validation.text()}")
+                        sequence.run.click()
+                        if not sequence.active:
+                            raise RuntimeError("Packaged sequence did not start.")
+                        deadline = monotonic() + 60
+                        return
                     except Exception:
                         traceback.print_exc()
-                        result = 1
+                        finish(1)
+                        return
                 elif (snapshot.status == SessionStatus.ERROR or network.status == SessionStatus.ERROR
                       or dual.snapshot.status == SessionStatus.ERROR
                       or manager.activity_log.status.phase == "error"
                       or monotonic() >= deadline):
-                    result = 1
-                else:
-                    return
-                timer.stop()
-                window.close()
+                    finish(1)
 
             timer.timeout.connect(check)
             timer.start(100)

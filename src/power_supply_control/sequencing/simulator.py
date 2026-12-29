@@ -36,6 +36,7 @@ class Instrument:
     connected: bool = True
     fault: str = ""
     reject_off: bool = False  # failure injection only
+    cv_blocked: bool = False  # simulate output ON but not yet in CV
 
     def __post_init__(self):
         Target(self.identifier)
@@ -72,6 +73,12 @@ def _transition(device, step, configured):
     """Pure state transition; used for preflight AND runtime validation."""
     if not device.connected or device.fault:
         raise SequenceFault(f"{device.identifier}: {device.fault or 'connection lost'}")
+    if step.action == Action.WAIT_CV:
+        if not device.output_enabled:
+            raise Rejected("WAIT CV requires OUTPUT ON.")
+        if step.target.channel is not None:
+            _channel(device, step.target)
+        return device
     if step.action == Action.SET_VI:
         c = _channel(device, step.target)
         if device.output_enabled and not device.allow_live_changes:
@@ -81,6 +88,8 @@ def _transition(device, step, configured):
                          if item.identifier == c.identifier else item for item in device.channels)
         configured.add(step.target)
         return replace(device, channels=channels)
+    if step.action not in (Action.OUTPUT_ON, Action.OUTPUT_OFF):
+        raise Rejected("Wait actions must be handled by the coordinator.")
     if step.target.channel is not None:
         raise Rejected("OUTPUT addresses the entire physical instrument in this simulator.")
     if step.action == Action.OUTPUT_ON:
@@ -130,6 +139,12 @@ class SimulatedBackend:
             self._devices[identifier] = replace(d, fault=reason,
                                                output_enabled=False if switch_off else d.output_enabled)
 
+    def set_cv_blocked(self, identifier, blocked=True):
+        if type(blocked) is not bool:
+            raise ValueError("Expected a boolean CV block.")
+        with self._lock:
+            self._devices[identifier] = replace(self._devices[identifier], cv_blocked=blocked)
+
     def disconnect(self, identifier):
         with self._lock:
             self._devices[identifier] = replace(self._devices[identifier], connected=False)
@@ -157,6 +172,8 @@ class SimulatedBackend:
                 steps += plan.steps
             try:
                 for step in steps:
+                    if step.action in (Action.WAIT, Action.WAIT_USER):
+                        continue
                     key = step.target.instrument
                     work[key] = _transition(work[key], step, configured)
             except SequenceFault as exc:
@@ -187,7 +204,21 @@ class _SimLease:
                 if d.output_enabled != self.expected[key]:
                     raise SequenceFault(f"{key}: unexpected output state.")
 
+    def cv_ready(self, target):
+        with self.backend._lock:
+            self.check_health()
+            if target.instrument not in self.keys:
+                raise SequenceFault("Target outside reservation.")
+            d = self.backend._devices[target.instrument]
+            if target.channel is not None:
+                _channel(d, target)
+            if not d.output_enabled:
+                raise SequenceFault("WAIT CV requires OUTPUT ON.")
+            return not d.cv_blocked
+
     def apply(self, step, stop):
+        if step.action in (Action.WAIT, Action.WAIT_CV, Action.WAIT_USER):
+            raise SequenceFault("Waits must be handled by the sequence coordinator.")
         # The simulator is synchronous. A real adapter must explicitly handle
         # an already-in-flight command and keep OFF higher priority than ON.
         with self.backend._lock:

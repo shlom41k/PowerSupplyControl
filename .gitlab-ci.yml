@@ -47,7 +47,7 @@ build_windows:
       if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       # Run the actual frozen GUI against single-channel, dual-channel and Ethernet simulators,
-      # including an isolated output profile save/load round trip.
+      # including output profile save/load and an isolated multi-instrument sequence CSV round trip.
       # No physical COM ports or TCP sockets are opened.
       $env:QT_QPA_PLATFORM = 'offscreen'
       $exe = (Resolve-Path 'dist\PowerSupplyControl.exe').Path

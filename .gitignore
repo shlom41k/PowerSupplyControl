@@ -19,3 +19,6 @@ venv/
 .env
 *.pysw
 src/power_supply_control/_build_info.py
+
+# User-created Power Sequencing plans (examples are tracked).
+/sequences/

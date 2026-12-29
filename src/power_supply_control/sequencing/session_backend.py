@@ -212,7 +212,26 @@ class _SessionLease:
     def check_health(self):
         self._ensure_ready(self._snapshots())
 
+    def cv_ready(self, target):
+        if target.instrument != self.session.session_id:
+            raise SequenceFault("Target outside reservation.")
+        snaps = self._snapshots()
+        self._ensure_ready(snaps)
+        if not self.expected_on:
+            raise SequenceFault("WAIT CV requires OUTPUT ON.")
+        if target.channel is not None:
+            if target.channel not in snaps:
+                raise SequenceFault("Unknown WAIT CV channel.")
+            snaps = {target.channel: snaps[target.channel]}
+        return all(s.state.regulation_mode == RegulationMode.CV
+                   and not s.verification_pending and s.operation is None
+                   for s in snaps.values())
+
     def apply(self, step, stop):
+        if step.action not in (Action.SET_VI, Action.OUTPUT_ON, Action.OUTPUT_OFF):
+            raise SequenceFault("Wait actions must be handled by the sequence coordinator.")
+        if step.target.instrument != self.session.session_id:
+            raise SequenceFault("Target outside reservation.")
         self.check_health()
         if stop.is_set():
             return Confirmation(step.target, step.action, False, None)
