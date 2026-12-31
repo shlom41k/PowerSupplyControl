@@ -352,12 +352,15 @@ class GraphTests(unittest.TestCase):
                 p.save_csv(annotated)
                 self.assertEqual(load_csv(annotated).snapshot.count, 61)
                 self.assertEqual(load_csv(annotated).user_markers, (marker,))
+                # The CSV importer stores a resolved path; Windows TEMP may
+                # use an 8.3 alias (e.g. RUNNER~1 instead of runneradmin).
+                expected_path = annotated.resolve(strict=True)
                 d.open_file(annotated)
                 for _ in range(100):
-                    if p.file_recording is not None and p.file_recording.path == annotated:
+                    if p.file_recording is not None and p.file_recording.path == expected_path:
                         break
                     QTest.qWait(20)
-                self.assertEqual(p.file_recording.path, annotated)
+                self.assertEqual(p.file_recording.path, expected_path)
                 self.assertEqual(p.user_markers, [marker])
                 p._rename_user_marker(0, "SSD")
                 p.save_csv(edited)

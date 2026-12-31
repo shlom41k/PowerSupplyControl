@@ -295,7 +295,9 @@ class DailyGuiTests(TestCase):
                              Path(window_module.__file__).resolve().parents[3]/"logs")
         with TemporaryDirectory() as folder, patch.object(sys, "frozen", True, create=True), \
                 patch.object(sys, "executable", str(Path(folder)/"PowerSupplyControl.exe")):
-            self.assertEqual(window_module.default_log_directory(), Path(folder)/"logs")
+            # Match the canonical parent of sys.executable even when TEMP
+            # is supplied via a Windows short name or a directory alias.
+            self.assertEqual(window_module.default_log_directory(), Path(folder).resolve()/"logs")
 
     def test_write_failure_reports_error_without_stopping_instruments(self):
         with TemporaryDirectory() as folder:
