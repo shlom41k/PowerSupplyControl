@@ -117,6 +117,45 @@ class ConnectionGuiTests(unittest.TestCase):
         self.assertFalse(p._preview_header_wrapped)
         self.assertEqual(self.w.scroll.horizontalScrollBar().maximum(), 0)
 
+    def test_resize_updates_scroll_geometry_without_extra_event_pass(self):
+        # A native resize can update the scroll area against the previous
+        # (wide) layout before queued LayoutRequests from child cards arrive.
+        p = self.p
+        self.w.resize(1250, 700)
+        p.modulation_button.click()
+        p.set_mode_collapsed(False)
+        self.app.processEvents()
+        self.w.resize(840, 550)
+        # Intentionally do NOT process events again: the completed resize
+        # must already have committed the new hints and scrollbar geometry.
+        self.assertEqual(self.w.scroll.horizontalScrollBar().maximum(), 0)
+        self.assertEqual(p.width(), self.w.scroll.viewport().width())
+        self.assertLessEqual(p.minimumSizeHint().width(), p.width())
+        self.assertTrue(p.sync.isVisible())
+        self.assertTrue(p.invert.isVisible())
+        self.app.processEvents()
+        self.assertEqual(self.w.scroll.horizontalScrollBar().maximum(), 0)
+        self.w.resize(1250, 700)
+        self.app.processEvents()
+        self.assertEqual(self.w.scroll.horizontalScrollBar().maximum(), 0)
+
+    def test_real_minimum_width_is_not_overridden(self):
+        from PySide6.QtCore import Qt
+        p = self.p
+        self.w.scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
+        p.setMinimumWidth(900)
+        self.w.resize(840, 550)
+        self.app.processEvents()
+        # The common main-window generator page may genuinely need a
+        # horizontal scrollbar. Do not suppress it or forcibly clip controls.
+        self.assertEqual(p.minimumWidth(), 900)
+        self.assertGreaterEqual(p.width(), 900)
+        self.assertGreater(self.w.scroll.horizontalScrollBar().maximum(), 0)
+        p.setMinimumWidth(0)
+        self.w.resize(1250, 700)
+        self.app.processEvents()
+        self.assertEqual(self.w.scroll.horizontalScrollBar().maximum(), 0)
+
     def test_shared_settings_and_persistence(self):
         g=self.w.connection_settings
         dialog=SettingsDialog(g,False,self.w)

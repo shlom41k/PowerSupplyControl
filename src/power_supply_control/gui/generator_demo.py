@@ -5,7 +5,7 @@ from math import isclose, isfinite
 from time import monotonic
 
 import pyqtgraph as pg
-from PySide6.QtCore import Qt, Signal, QTimer, QSettings
+from PySide6.QtCore import Qt, Signal, QTimer, QSettings, QCoreApplication, QEvent
 from PySide6.QtWidgets import (
     QApplication, QBoxLayout, QCheckBox, QComboBox, QFrame, QGridLayout,
     QHBoxLayout, QLabel, QLineEdit, QMainWindow, QPushButton, QScrollArea, QDoubleSpinBox,
@@ -816,9 +816,54 @@ class GeneratorPanel(QWidget):
             raise ValueError("Frequency must be positive and finite.")
         return value
 
+    def _sync_scroll_geometry(self, *, reflow=False):
+        """Commit new size hints and let the owning scroll area resize us."""
+        # QScrollArea reparents its content to the viewport. Standalone
+        # panels and panels still being constructed have no owning scroll.
+        viewport = self.parentWidget()
+        scroll = viewport.parentWidget() if viewport is not None else None
+        if (not isinstance(scroll, QScrollArea) or scroll.widget() is not self
+                or not scroll.widgetResizable() or not self.isVisible()
+                or getattr(self, "_syncing_scroll_geometry", False)):
+            return
+        # A delayed LayoutRequest may arrive after the viewport has already
+        # shrunk. Recheck only when the new minimum actually allows shrinking;
+        # legitimate horizontal overflow in the main window must remain.
+        if not reflow and not (
+                self.width() > viewport.width() >= minimum_width(self)):
+            return
+        self._syncing_scroll_geometry = True
+        try:
+            if reflow:
+                # Direction/column changes invalidate child layouts first.
+                # Flush their size-hint caches bottom-up; otherwise the top
+                # layout and QScrollArea can still see the previous wide row.
+                for widget in (self.mode_buttons_widget, self.mode_nav,
+                               self.mode_checks, self.burst_content, self.mode_content,
+                               self.mode_card, self.output_card, self.memory_card,
+                               self.graph_card):
+                    widget.layout().invalidate()
+                    widget.updateGeometry()
+                self.body.invalidate()
+                self.body.activate()
+                self.updateGeometry()
+            # Send only the owning scroll area's layout request, not a nested
+            # general event loop. Qt honours its normal minimum/maximum sizes
+            # and updates both the child geometry and the scrollbar range.
+            QCoreApplication.sendEvent(scroll, QEvent(QEvent.Type.LayoutRequest))
+        finally:
+            self._syncing_scroll_geometry = False
+
+    def event(self, event):
+        result = super().event(event)
+        if event.type() == QEvent.Type.LayoutRequest:
+            self._sync_scroll_geometry()
+        return result
+
     def fit_width(self, width):
         # Use the viewport/shell width, not the panel minimum width: a scroll
         # area may keep its child wider when the cards no longer fit.
+        width_changed = width != self._available_width
         self._available_width = width
         if hasattr(self, "burst_grid"):
             self._layout_burst_controls(Waveform(self.shape.currentData()))
@@ -837,10 +882,13 @@ class GeneratorPanel(QWidget):
         else:
             self.memory_card.setMinimumWidth(0)
             self.memory_card.setMaximumWidth(16777215)
-        if self.control_cards.direction() != direction:
+        cards_changed = self.control_cards.direction() != direction
+        if cards_changed:
             self.control_cards.setDirection(direction)
             self.layout().invalidate()
             self.updateGeometry()
+        if width_changed or cards_changed:
+            self._sync_scroll_geometry(reflow=True)
 
     def load_settings(self, s):
         self._updating = True
