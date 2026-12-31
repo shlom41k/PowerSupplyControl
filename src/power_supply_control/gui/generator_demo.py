@@ -51,6 +51,24 @@ def card():
     return frame, layout
 
 
+def minimum_width(widget):
+    # Explicit minimums (including fixed controls) also constrain layouts.
+    return max(0, widget.minimumWidth(), widget.minimumSizeHint().width())
+
+
+def fitting_columns(widths, spacing, available):
+    """Keep one row if possible; otherwise fit the actual column maxima."""
+    if not widths:
+        return 1
+    if sum(widths) + spacing * (len(widths)-1) <= available:
+        return len(widths)
+    for cols in range((len(widths)+1)//2, 0, -1):
+        required = sum(max(widths[i::cols]) for i in range(cols)) + spacing * (cols-1)
+        if required <= available:
+            return cols
+    return 1
+
+
 class NoWheelCombo(QComboBox):
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -409,7 +427,7 @@ class GeneratorPanel(QWidget):
         self.mode_row = mode_row = QBoxLayout(QBoxLayout.Direction.LeftToRight)
         mode_row.setSpacing(5)
         self.mode_nav = QWidget()
-        nav = QHBoxLayout(self.mode_nav)
+        nav = QBoxLayout(QBoxLayout.Direction.LeftToRight, self.mode_nav)
         nav.setContentsMargins(0, 0, 0, 0)
         nav.setSpacing(5)
         self.mode_toggle = self._section_toggle("Signal mode")
@@ -433,17 +451,18 @@ class GeneratorPanel(QWidget):
         mode_body = QVBoxLayout(self.mode_content)
         mode_body.setContentsMargins(2, 0, 2, 0)
         mode_body.setSpacing(4)
-        mode_buttons = QHBoxLayout(self.mode_buttons_widget)
+        self.mode_button_grid = mode_buttons = QGridLayout(self.mode_buttons_widget)
         mode_buttons.setContentsMargins(0, 0, 0, 0)
         mode_buttons.setSpacing(5)
         self.continuous_button = button("Continuous", lambda: self.select_mode(SignalMode.CONTINUOUS))
         self.burst_button = button("Burst", lambda: self.select_mode(SignalMode.BURST))
-        mode_buttons.addWidget(self.continuous_button)
-        mode_buttons.addWidget(self.burst_button)
+        mode_buttons.addWidget(self.continuous_button, 0, 0)
+        mode_buttons.addWidget(self.burst_button, 0, 1)
         self.sweep_button = button("Sweep", lambda: self.select_mode(SignalMode.SWEEP))
-        mode_buttons.addWidget(self.sweep_button)
+        mode_buttons.addWidget(self.sweep_button, 0, 2)
         self.modulation_button = button("Modulation", lambda: self.select_mode(SignalMode.MODULATION))
-        mode_buttons.addWidget(self.modulation_button)
+        mode_buttons.addWidget(self.modulation_button, 0, 3)
+        self._mode_button_columns = 4
         self._mode_buttons = {SignalMode.CONTINUOUS: self.continuous_button,
                               SignalMode.BURST: self.burst_button, SignalMode.SWEEP: self.sweep_button,
                               SignalMode.MODULATION: self.modulation_button}
@@ -596,19 +615,21 @@ class GeneratorPanel(QWidget):
 
         self.graph_card, graph_layout = card()
         graph_layout.setContentsMargins(8, 5, 8, 5)
-        graph_header = QHBoxLayout()
+        self.graph_header = graph_header = QGridLayout()
         graph_header.setSpacing(5)
+        graph_header.setColumnStretch(1, 1)
+        self._preview_header_wrapped = False
         self.preview_toggle = self._section_toggle("Waveform preview")
-        graph_header.addWidget(self.preview_toggle)
+        graph_header.addWidget(self.preview_toggle, 0, 0)
         self.preview_note = label("", "muted", True)
-        graph_header.addWidget(self.preview_note, 1)
+        graph_header.addWidget(self.preview_note, 0, 1)
         self.preview_kind = NoWheelCombo()
         self.preview_kind.addItems(["Frequency", "Waveform"])
         self.preview_kind.setToolTip("Select frequency, amplitude envelope or nominal voltage waveform.")
         self.preview_kind.hide()
-        graph_header.addWidget(self.preview_kind)
+        graph_header.addWidget(self.preview_kind, 0, 2)
         self.reset_view = button("Reset view", self.reset_plot)
-        graph_header.addWidget(self.reset_view)
+        graph_header.addWidget(self.reset_view, 0, 3)
         graph_layout.addLayout(graph_header)
         self.graph_content = QWidget()
         graph_body = QVBoxLayout(self.graph_content)
@@ -714,14 +735,54 @@ class GeneratorPanel(QWidget):
     def _fit_mode_header(self):
         # Keep common header controls in one row when possible. At narrow
         # widths wrap the header itself, never move them into the collapse area.
-        self.mode_nav.layout().invalidate()
+        available = max(1, self._available_width - 46)
+        nav = self.mode_nav.layout()
+        grid = self.mode_button_grid
+        buttons = tuple(self._mode_buttons.values())
+        widths = [minimum_width(b) for b in buttons]
+        button_row_width = sum(widths) + grid.horizontalSpacing() * (len(buttons)-1)
+        nav_width = minimum_width(self.mode_toggle) + nav.spacing() + button_row_width
+        cols = fitting_columns(widths, grid.horizontalSpacing(), available)
+        changed = cols != self._mode_button_columns
+        if changed:
+            self._mode_button_columns = cols
+            for i, b in enumerate(buttons):
+                grid.removeWidget(b)
+                grid.addWidget(b, i // cols, i % cols)
+            grid.invalidate()
+        nav_direction = (QBoxLayout.Direction.LeftToRight if nav_width <= available
+                         else QBoxLayout.Direction.TopToBottom)
+        if nav.direction() != nav_direction:
+            nav.setDirection(nav_direction)
+            changed = True
         self.mode_checks_layout.invalidate()
-        needed = self.mode_nav.minimumSizeHint().width() + self.mode_checks.minimumSizeHint().width() + 5
-        direction = (QBoxLayout.Direction.LeftToRight if needed <= self._available_width - 46
+        needed = nav_width + minimum_width(self.mode_checks) + self.mode_row.spacing()
+        direction = (QBoxLayout.Direction.LeftToRight if needed <= available
                      else QBoxLayout.Direction.TopToBottom)
         if self.mode_row.direction() != direction:
             self.mode_row.setDirection(direction)
+            changed = True
+        nav.invalidate()
+        if changed:
             self.mode_row.invalidate()
+            self.updateGeometry()
+
+    def _fit_preview_header(self):
+        # A long note plus the mode-specific selector may otherwise force the
+        # entire scroll-area child wider. Move the note below the controls.
+        grid = self.graph_header
+        items = [w for w in (self.preview_toggle, self.preview_note, self.preview_kind,
+                             self.reset_view) if not w.isHidden()]
+        needed = sum(minimum_width(w) for w in items) + grid.horizontalSpacing() * (len(items)-1)
+        wrapped = needed > self._available_width - 46
+        if wrapped != self._preview_header_wrapped:
+            self._preview_header_wrapped = wrapped
+            grid.removeWidget(self.preview_note)
+            if wrapped:
+                grid.addWidget(self.preview_note, 1, 0, 1, 4)
+            else:
+                grid.addWidget(self.preview_note, 0, 1)
+            grid.invalidate()
             self.updateGeometry()
 
     def _sync_timing(self, source):
@@ -761,6 +822,8 @@ class GeneratorPanel(QWidget):
         self._available_width = width
         if hasattr(self, "burst_grid"):
             self._layout_burst_controls(Waveform(self.shape.currentData()))
+        if hasattr(self, "graph_header"):
+            self._fit_preview_header()
         memory_width = self.memory_card.minimumSizeHint().width()
         required = self.output_card.minimumSizeHint().width() + memory_width + 24 + 9
         # Match the PSU measurement-card sizing by available window width.
@@ -949,11 +1012,10 @@ class GeneratorPanel(QWidget):
             keys = []
         # Measure natural minimums rather than forcing fields to clip. Reserve
         # card margins and scrollbar room. Only wrap if the entire row won't fit.
-        widths = [max(1, self._burst_fields[k].minimumSizeHint().width()) for k in keys]
+        widths = [minimum_width(self._burst_fields[k]) for k in keys]
         available = max(1, self._available_width - 46)
         spacing = self.burst_grid.horizontalSpacing()
-        one_row = sum(widths) + spacing * max(0, len(keys)-1) <= available
-        cols = max(1, len(keys) if one_row else (len(keys)+1)//2)
+        cols = fitting_columns(widths, spacing, available)
         layout_key = (tuple(keys), cols)
         if self._burst_layout_key == layout_key:
             return
@@ -1549,6 +1611,7 @@ class GeneratorPanel(QWidget):
                 note += " · slow animation"
             note += " · not measured"
         self.preview_note.setText(note)
+        self._fit_preview_header()
         self.preview_note.setToolTip(
             "Calculated waveform, not a measurement. Burst shading marks calculated packet intervals. "
             "Burst cursor is a slow visualization; Sweep cursor follows the simulator clock at GUI refresh rate. "

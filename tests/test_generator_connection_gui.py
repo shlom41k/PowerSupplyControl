@@ -64,11 +64,58 @@ class ConnectionGuiTests(unittest.TestCase):
         self.assertTrue(p.runtime_controls.isHidden())
         self.w.resize(840,550)
         self.app.processEvents()
-        self.assertEqual(self.w.scroll.horizontalScrollBar().maximum(),0)
+        self.assertEqual(
+            self.w.scroll.horizontalScrollBar().maximum(), 0,
+            f"viewport={self.w.scroll.viewport().width()}, panel={p.width()}, "
+            f"minimum={p.minimumSizeHint().width()}, "
+            f"output={p.output_card.minimumSizeHint().width()}, "
+            f"memory={p.memory_card.minimumSizeHint().width()}, "
+            f"mode={p.mode_card.minimumSizeHint().width()}, "
+            f"preview={p.graph_card.minimumSizeHint().width()}")
         self.assertTrue(p.sync.isVisible())
         self.assertTrue(p.invert.isVisible())
         self.w.change_theme("Dark")
         self.assertTrue(p.sync.isVisible())
+
+    def test_compact_layout_with_wider_native_controls(self):
+        # Simulate larger native size hints without depending on a particular
+        # Windows font installation or weakening the no-overflow assertion.
+        p = self.p
+        for button in p._mode_buttons.values():
+            button.setMinimumWidth(140)
+        p.preview_note.setMinimumWidth(300)
+        p.preview_kind.setMinimumWidth(180)
+        p.reset_view.setMinimumWidth(110)
+        for key, width in zip(("mod_type", "am_source", "am_shape", "am_frequency", "am_depth"),
+                              (250, 220, 250, 240, 230)):
+            p._burst_fields[key].setMinimumWidth(width)
+        self.w.resize(1650, 700)
+        p.modulation_button.click()
+        p.set_mode_collapsed(False)
+        self.app.processEvents()
+        self.assertEqual(p._burst_layout_key[1], 5)
+        self.w.resize(840, 550)
+        self.app.processEvents()
+        self.assertEqual(self.w.scroll.horizontalScrollBar().maximum(), 0)
+        self.assertEqual(p.width(), self.w.scroll.viewport().width())
+        self.assertLessEqual(p._burst_layout_key[1], 2)
+        self.assertEqual(p.mode_nav.layout().direction(), QBoxLayout.Direction.TopToBottom)
+        self.assertTrue(p._preview_header_wrapped)
+        for control in (p.sync, p.invert, p.continuous_button, p.modulation_button,
+                        p.preview_toggle, p.preview_kind, p.reset_view):
+            self.assertTrue(control.isVisible())
+        p.set_mode_collapsed(True)
+        self.app.processEvents()
+        self.assertEqual(self.w.scroll.horizontalScrollBar().maximum(), 0)
+        self.assertTrue(p.sync.isVisible())
+        self.assertTrue(p.modulation_button.isVisible())
+        p.set_mode_collapsed(False)
+        self.w.resize(1650, 700)
+        self.app.processEvents()
+        self.assertEqual(p.mode_nav.layout().direction(), QBoxLayout.Direction.LeftToRight)
+        self.assertEqual(p._burst_layout_key[1], 5)
+        self.assertFalse(p._preview_header_wrapped)
+        self.assertEqual(self.w.scroll.horizontalScrollBar().maximum(), 0)
 
     def test_shared_settings_and_persistence(self):
         g=self.w.connection_settings
