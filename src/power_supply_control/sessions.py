@@ -1520,6 +1520,7 @@ class DeviceManager:
         self._interval = validate_poll_interval(poll_interval, self._poll_mode)
         self._lock = RLock()
         self._sessions: dict[str, DeviceSession] = {}
+        self._external_serial_owners = {}
         self._closed = False
         self.activity_log = ActivityLog()
 
@@ -1545,6 +1546,31 @@ class DeviceManager:
     @property
     def poll_mode(self) -> PollingMode:
         return self._poll_mode
+
+    def reserve_external_serial(self, port):
+        """Reserve a canonical port for a non-PSU session without exposing it
+        to PSU acquisition, profiles, protection or sequencing."""
+        port = canonical_port(port)
+        with self._lock:
+            if self._closed:
+                raise SessionUnavailable("Device manager is closed.")
+            previous = self._sessions.get(port)
+            if port in self._external_serial_owners or (previous is not None and previous.alive):
+                raise SessionUnavailable(f"{port}: a session already owns this port.")
+            token = object()
+            self._external_serial_owners[port] = token
+            return token
+
+    def release_external_serial(self, port, token):
+        with self._lock:
+            port = canonical_port(port)
+            if port in self._external_serial_owners and self._external_serial_owners[port] is token:
+                del self._external_serial_owners[port]
+
+    @property
+    def external_serial_ports(self):
+        with self._lock:
+            return frozenset(self._external_serial_owners)
 
     def connect(self, settings: SerialSettings | EthernetSettings | DPS150Settings, *, allow_remote: bool = False,
                 display: bool = True, refresh_on_connect: bool = False,
@@ -1590,7 +1616,7 @@ class DeviceManager:
             if self._closed:
                 raise SessionUnavailable("Device manager is closed.")
             previous = self._sessions.get(port)
-            if previous is not None and previous.alive:
+            if port in self._external_serial_owners or (previous is not None and previous.alive):
                 raise SessionUnavailable(f"{port}: a session already owns this port.")
             session = DeviceSession(session_settings, self._registry,
                                     transport_factory, poll_interval=interval, poll_mode=mode,

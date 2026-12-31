@@ -278,7 +278,7 @@ class GuiTests(unittest.TestCase):
         w = self.window
         selector = w.interface_selector
         self.assertEqual([selector.itemText(i) for i in range(selector.count())],
-                         ["RS-232", "Ethernet", "UART", "USB"])
+                         ["RS-232", "Ethernet", "UART", "USB", "Generator"])
         self.assertEqual(w.connection_interface, "RS-232")
         self.assertTrue(selector.model().item(0).isEnabled())
         self.assertTrue(selector.model().item(1).isEnabled())

@@ -1,4 +1,4 @@
-"""Qt presentation layer. The DeviceManager remains the only serial I/O owner."""
+"""Qt presentation layer. Independent workers own all instrument I/O."""
 from concurrent.futures import Future
 from dataclasses import asdict, dataclass, replace
 from threading import Thread
@@ -29,7 +29,9 @@ from ..transport.dps150_simulator import DPS150SimulatedSerial
 from ..transport.dps150_protocol import DPS150Protection, PROTECTION_FIELDS
 from ..ethernet_probe import identify_ethernet, identify_demo_ethernet
 from .demo_n5700 import DemoN5700Transport
-from ..transport.serial_transport import SerialSettings, list_ports
+from .generator_connections import GeneratorConnections, GENERATOR_INTERFACE
+from .generator_demo import describe
+from ..transport.serial_transport import SerialSettings, GeneratorSerialSettings, list_ports
 from .plot import GraphPanel, ArchiveDialog
 from .output_profiles import OutputProfilesDialog
 from .power_sequencing import PowerSequencingDialog
@@ -89,17 +91,21 @@ class Pending:
 
 
 class SettingsDialog(QDialog):
-    def __init__(self, settings: SerialSettings, animate: bool, parent, *,
+    def __init__(self, settings: SerialSettings | GeneratorSerialSettings, animate: bool, parent, *,
                  poll_mode=PollingMode.SLOW, poll_interval=1.0):
         super().__init__(parent)
+        self.generator = isinstance(settings, GeneratorSerialSettings)
+        self._original_settings = settings
         self.setWindowTitle("Connection settings" + (f" — {settings.port}" if settings.port != "PLACEHOLDER" else ""))
         form = QFormLayout(self)
         form.addRow(label("Settings apply to new connections only.", "muted", True))
         self.baud = QComboBox()
-        self.baud.addItems(["300", "600", "1200", "2400", "4800", "9600"])
+        self.baud.addItems([str(v) for v in GeneratorSerialSettings.BAUD_RATES] if self.generator else
+                           ["300", "600", "1200", "2400", "4800", "9600"])
         self.baud.setCurrentText(str(settings.baudrate))
         self.parity = QComboBox()
-        for text, value in (("8N2", "N"), ("7E2", "E"), ("7O2", "O")):
+        for text, value in ((("8N1", "N"), ("7E1", "E"), ("7O1", "O")) if self.generator else
+                            (("8N2", "N"), ("7E2", "E"), ("7O2", "O"))):
             self.parity.addItem(text, value)
         self.parity.setCurrentIndex(self.parity.findData(settings.parity))
         self.timeout = QDoubleSpinBox()
@@ -114,6 +120,12 @@ class SettingsDialog(QDialog):
         self.poll_delay = QComboBox()
         self._fill_delays(round(poll_interval*1000), allow_custom=True)
         self.poll_mode.currentIndexChanged.connect(self._poll_mode_changed)
+        if self.generator:
+            self.poll_delay.clear()
+            delays = sorted(set((100, 200, 250, 500, 1000, 2000, 5000, 10000, settings.polling_delay_ms)))
+            for delay in delays:
+                self.poll_delay.addItem(f"{delay} ms", delay)
+            self.poll_delay.setCurrentIndex(self.poll_delay.findData(settings.polling_delay_ms))
         self.poll_delay.setToolTip("Wait after each completed acquisition or command. Actual sample period also includes serial I/O.")
         self.poll_mode.setToolTip("Slow: full state every cycle. Fast: U/I/output/condition every cycle, full state periodically. "
                                   "Commands always use full verification.")
@@ -134,6 +146,10 @@ class SettingsDialog(QDialog):
             "An OUTPUT OFF write bypasses this gap, but cannot interrupt in-flight I/O.")
         self.dtr = QCheckBox("DTR/DSR flow control")
         self.dtr.setChecked(settings.dsrdtr)
+        if self.generator:
+            self.handshake = QComboBox()
+            self.handshake.addItems(GeneratorSerialSettings.HANDSHAKES)
+            self.handshake.setCurrentText(settings.handshake)
         self.animate = QCheckBox("Show READING / LOADING on instrument display")
         self.animate.setChecked(animate)
         def group(title):
@@ -151,7 +167,10 @@ class SettingsDialog(QDialog):
         group("Connection")
         form.addRow("Baud rate", self.baud)
         form.addRow("Framing", self.parity)
-        form.addRow(self.dtr)
+        if self.generator:
+            form.addRow("Handshake", self.handshake)
+        else:
+            form.addRow(self.dtr)
         form.addRow("Port settle delay", self.port_settle)
         form.addRow("Remote settle delay", self.remote_settle)
 
@@ -160,17 +179,26 @@ class SettingsDialog(QDialog):
         form.addRow("SCPI command delay", self.scpi_delay)
 
         group("State polling")
-        form.addRow("Polling mode", self.poll_mode)
+        if not self.generator:
+            form.addRow("Polling mode", self.poll_mode)
         form.addRow("Polling delay", self.poll_delay)
         actions = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
         actions.accepted.connect(self.accept)
         actions.rejected.connect(self.reject)
         footer = QHBoxLayout()
         footer.setSpacing(6)
-        footer.addWidget(self.animate, alignment=Qt.AlignmentFlag.AlignVCenter)
+        if not self.generator:
+            footer.addWidget(self.animate, alignment=Qt.AlignmentFlag.AlignVCenter)
         footer.addStretch()
         footer.addWidget(actions, alignment=Qt.AlignmentFlag.AlignVCenter)
         form.addRow(footer)
+        if self.generator:
+            self.dtr.hide()
+            self.poll_mode.hide()
+            self.animate.hide()
+            self.poll_delay.setToolTip("Prepared interval for state readback; does not control the calculated waveform preview.")
+            self.remote_settle.setToolTip("Wait after successful identification before state readback.")
+            self.scpi_delay.setToolTip("Minimum idle gap between completed SCPI transactions.")
         self.adjustSize()
         self.resize(max(450, self.minimumSizeHint().width()), self.sizeHint().height())
 
@@ -191,6 +219,13 @@ class SettingsDialog(QDialog):
 
     def values(self):
         parity = self.parity.currentData()
+        if self.generator:
+            return GeneratorSerialSettings(self._original_settings.port, baudrate=int(self.baud.currentText()),
+                bytesize=8 if parity == "N" else 7, parity=parity,
+                timeout=self.timeout.value(), write_timeout=self.timeout.value(),
+                handshake=self.handshake.currentText(), port_settle_ms=self.port_settle.value(),
+                remote_settle_ms=self.remote_settle.value(), scpi_delay_ms=self.scpi_delay.value(),
+                polling_delay_ms=self.poll_delay.currentData())
         return (SerialSettings("PLACEHOLDER", baudrate=int(self.baud.currentText()),
                               bytesize=8 if parity == "N" else 7, parity=parity,
                               timeout=self.timeout.value(), write_timeout=self.timeout.value(),
@@ -346,11 +381,15 @@ class MainWindow(QMainWindow):
 
     def __init__(self, manager: DeviceManager | None = None, port_provider=list_ports,
                  *, demo=False, parent=None, theme_settings=None, log_directory=None,
-                 ethernet_probe=None, experimental_n5700=False, usb_port_provider=None):
+                 ethernet_probe=None, experimental_n5700=False, usb_port_provider=None, generator_session_factory=None):
         super().__init__(parent)
         self.manager = manager or DeviceManager()
         self.port_provider = port_provider
         self.demo = demo
+        self._generator_session_factory = generator_session_factory
+        self._generator_enabled = not demo or generator_session_factory is not None
+        self._generator_settings_by_port = {}
+        self._selected_generator = None
         self.usb_port_provider = usb_port_provider or (
             (lambda: (("COM29", "Simulated DPS-150"),)) if demo else
             (lambda: tuple((p.port, p.description) for p in discover_dps150_ports())))
@@ -424,6 +463,8 @@ class MainWindow(QMainWindow):
         self._shutdown_complete = False
         self._last_log_status = None
         self._build()
+        kwargs = ({"factory": generator_session_factory} if generator_session_factory is not None else {})
+        self.generators = GeneratorConnections(self.manager, self.stack, self._notify, **kwargs)
         if self._logging_requested:
             self._start_daily_log()
         self.refresh_ports()
@@ -500,6 +541,10 @@ class MainWindow(QMainWindow):
             idx = self.interface_selector.count() - 1
             item = self.interface_selector.model().item(idx)
             item.setEnabled(interface in self.SUPPORTED_INTERFACES)
+        self.interface_selector.addItem("Generator", GENERATOR_INTERFACE)
+        self.interface_selector.model().item(self.interface_selector.count()-1).setEnabled(self._generator_enabled)
+        self.interface_selector.setItemData(self.interface_selector.count()-1,
+            "Agilent 33250A · RS-232", Qt.ItemDataRole.ToolTipRole)
         self.interface_selector.setCurrentIndex(
             self.interface_selector.findData(ConnectionInterface.RS232.value))
         self.interface_selector.currentIndexChanged.connect(self._on_interface_changed)
@@ -1463,6 +1508,8 @@ class MainWindow(QMainWindow):
             text, kind, _ = self.power_button._appearance
             self.power_button.update_appearance(text, kind)
         self.plot.apply_theme()
+        for entry in self.generators.entries.values():
+            entry.panel.apply_theme()
         if self._archive_dialog is not None:
             self._archive_dialog.apply_theme()
         self.output_badge.update()
@@ -1511,6 +1558,7 @@ class MainWindow(QMainWindow):
             s.port for s in self.manager.snapshots()
             if self.manager.get(s.port).alive
         }
+        owned.update(self.manager.external_serial_ports)
         usb = self.connection_interface == ConnectionInterface.USB
         cache = self._usb_port_cache if usb else self._port_cache
         available = [(p, d) for p, d in dict(cache).items() if p not in owned]
@@ -1533,7 +1581,8 @@ class MainWindow(QMainWindow):
         return self.interface_selector.currentData()
 
     def _on_interface_changed(self, *_):
-        if self.connection_interface not in self.SUPPORTED_INTERFACES:
+        if (self.connection_interface not in self.SUPPORTED_INTERFACES
+                and not (self.connection_interface == GENERATOR_INTERFACE and self._generator_enabled)):
             self.interface_selector.setCurrentIndex(
                 self.interface_selector.findData(ConnectionInterface.RS232.value))
         if not hasattr(self, "ethernet_status"):
@@ -1542,7 +1591,8 @@ class MainWindow(QMainWindow):
         self.ports.setVisible(not ethernet)
         self.refresh_button.setVisible(not ethernet)
         serial = self.connection_interface == ConnectionInterface.RS232
-        self.settings_button.setVisible(serial or self.connection_interface == ConnectionInterface.USB)
+        generator = self.connection_interface == GENERATOR_INTERFACE
+        self.settings_button.setVisible(serial or generator or self.connection_interface == ConnectionInterface.USB)
         self.ethernet_host.setVisible(ethernet)
         self.ethernet_port.setVisible(ethernet)
         self.auto_refresh.setVisible(serial)
@@ -1556,6 +1606,9 @@ class MainWindow(QMainWindow):
             else:
                 side_hint = "Connect an N5700 using its IP address."
                 main_hint = "Enter the instrument IP address and click Connect."
+        elif generator:
+            side_hint = "Connect an Agilent 33250A via RS-232."
+            main_hint = "Select the generator COM port and click Connect."
         elif not serial:
             side_hint = "Connect an FNIRSI DPS-150 via USB."
             main_hint = "Select a DPS-150 USB port and click Connect."
@@ -1577,7 +1630,7 @@ class MainWindow(QMainWindow):
 
     def _connection_target(self):
         """Canonical endpoint displayed in the toolbar; never the Devices selection."""
-        if self.connection_interface in (ConnectionInterface.RS232, ConnectionInterface.USB):
+        if self.connection_interface in (ConnectionInterface.RS232, ConnectionInterface.USB, GENERATOR_INTERFACE):
             return self.ports.currentData()
         if self.connection_interface == ConnectionInterface.ETHERNET:
             try:
@@ -1610,10 +1663,13 @@ class MainWindow(QMainWindow):
             enabled = (self._ethernet_future is None and bool(self.ethernet_host.text().strip())
                        and session is None)
         else:
-            enabled = (self.connection_interface in (ConnectionInterface.RS232, ConnectionInterface.USB)
-                       and self._connection_target() is not None and session is None)
+            port = self._connection_target()
+            enabled = (self.connection_interface in (ConnectionInterface.RS232, ConnectionInterface.USB, GENERATOR_INTERFACE)
+                       and port is not None and session is None
+                       and port not in self.manager.external_serial_ports
+                       and (self.connection_interface != GENERATOR_INTERFACE or self._generator_enabled))
         self.connect_button.setEnabled(not self._closing and enabled and not ethernet)
-        self.settings_button.setEnabled(not self._closing and (self.connection_interface != ConnectionInterface.USB
+        self.settings_button.setEnabled(not self._closing and (self.connection_interface not in (ConnectionInterface.USB, GENERATOR_INTERFACE)
                                                                or self._connection_target() is not None))
         self.ethernet_connect_button.setEnabled(bool(
             not self._closing and ethernet and enabled
@@ -1641,7 +1697,10 @@ class MainWindow(QMainWindow):
         return None
 
     def _update_disconnect_button(self):
-        self.disconnect_button.setEnabled(self._disconnect_session() is not None)
+        entry = self._selected_generator
+        generator_ready = (not self._closing and entry is not None and entry.ready
+                           and not entry.busy and self.connection_interface == GENERATOR_INTERFACE)
+        self.disconnect_button.setEnabled(bool(generator_ready or self._disconnect_session() is not None))
 
     def _set_ethernet_status(self, text, *, error=False):
         self._ethernet_result_visible = True
@@ -1736,8 +1795,27 @@ class MainWindow(QMainWindow):
             self._connect_ethernet()
             return
         port = self.ports.currentData()
+        if self.connection_interface == GENERATOR_INTERFACE:
+            if not port or not self._generator_enabled or port not in dict(self._port_cache):
+                return
+            try:
+                self.generators.connect(self._generator_settings_for(port), self.stack.width())
+                # Do not resurrect a stale PSU connection error for a port
+                # now explicitly being used for a generator.
+                try:
+                    previous = self.manager.get(port)
+                except SessionUnavailable:
+                    pass
+                else:
+                    if previous.snapshot.status == SessionStatus.ERROR:
+                        self._dismissed_errors[port] = previous
+                self.tick()
+            except Exception as exc:
+                self._notify(f"{port}: {exc}", True)
+            return
         if not port or self.connection_interface not in (ConnectionInterface.RS232, ConnectionInterface.USB) or self._connection_session() is not None:
             return
+        self.generators.errors.pop(port, None)
         if self.connection_interface == ConnectionInterface.USB:
             try:
                 if port not in dict(self._usb_port_cache):
@@ -1773,6 +1851,11 @@ class MainWindow(QMainWindow):
             self._notify(f"{port}: {exc}", True)
 
     def disconnect_port(self, port):
+        entry = self.generators.entries.get(port)
+        if entry is not None:
+            entry.disconnect()
+            self.tick()
+            return
         try:
             if self._profile_owns(self.manager.get(port)):
                 raise ValueError("Stop the running profile or sequence before disconnecting this instrument.")
@@ -1785,6 +1868,11 @@ class MainWindow(QMainWindow):
     def disconnect_selected(self):
         # Recheck the selected card and interface even if invoked directly or
         # the connection state has changed since the button was last painted.
+        entry = self._selected_generator
+        if (not self._closing and entry is not None and entry.ready and not entry.busy
+                and self.connection_interface == GENERATOR_INTERFACE):
+            self.disconnect_port(entry.port)
+            return
         session = self._disconnect_session()
         if session is None:
             self._update_disconnect_button()
@@ -1852,8 +1940,37 @@ class MainWindow(QMainWindow):
                 "response_timeout": settings.response_timeout, "polling_delay_ms": delay}))
             self.theme_settings.sync()
 
+    def _generator_settings_for(self, port):
+        port = canonical_port(port)
+        if port not in self._generator_settings_by_port:
+            config = GeneratorSerialSettings(port, handshake="DTR/DSR",
+                                             port_settle_ms=800, scpi_delay_ms=100)
+            if self.theme_settings is not None:
+                raw = self.theme_settings.value(f"generator_serial_settings/{port}", "", type=str)
+                if raw:
+                    try:
+                        data = json.loads(raw)
+                        data["port"] = port
+                        config = GeneratorSerialSettings(**data)
+                    except (ValueError, TypeError, KeyError):
+                        self._notify(f"{port}: invalid generator settings; using defaults.", True)
+            self._generator_settings_by_port[port] = config
+        return self._generator_settings_by_port[port]
+
     def open_settings(self):
         port = self.ports.currentData()
+        if self.connection_interface == GENERATOR_INTERFACE:
+            if not port:
+                return
+            dialog = SettingsDialog(self._generator_settings_for(port), False, self)
+            if dialog.exec() == QDialog.DialogCode.Accepted:
+                settings = dialog.values()
+                self._generator_settings_by_port[port] = settings
+                if self.theme_settings is not None:
+                    self.theme_settings.setValue(f"generator_serial_settings/{port}", json.dumps(asdict(settings)))
+                    self.theme_settings.sync()
+                self._notify(f"{port}: generator settings updated for new connections only.")
+            return
         if self.connection_interface == ConnectionInterface.USB:
             if not port:
                 return
@@ -1881,6 +1998,10 @@ class MainWindow(QMainWindow):
 
     def _user_device_selection(self, *_):
         self._selection_changed()
+        if self._selected_generator is not None and not self._closing:
+            self.interface_selector.setCurrentIndex(self.interface_selector.findData(GENERATOR_INTERFACE))
+            self._update_connect_button()
+            return
         session = self._session()
         if session is None or self._closing:
             return
@@ -1902,12 +2023,16 @@ class MainWindow(QMainWindow):
         item = self.devices.currentItem()
         port = item.data(Qt.ItemDataRole.UserRole) if item else None
         channel = item.data(CHANNEL_ID_ROLE) if item else None
-        owner = self.manager.get(port) if port else None
+        entry = self.generators.entries.get(port)
+        old_generator = self._selected_generator
+        self._selected_generator = entry if entry and entry.ready else None
+        owner = self.manager.get(port) if port and entry is None else None
         selected_session = owner.channel_view(channel) if owner and channel else owner
         if owner and not channel and getattr(owner, "channel_views", ()):
             selected_session = owner.channel_views[0]
             channel = selected_session.channel_id
-        if port != self._selected or selected_session is not self._selected_session:
+        if (port != self._selected or selected_session is not self._selected_session
+                or old_generator is not self._selected_generator):
             old_port = self._selected
             self._selected = port
             self._selected_channel = channel
@@ -1924,7 +2049,7 @@ class MainWindow(QMainWindow):
 
     def _device_menu(self, pos):
         item = self.devices.itemAt(pos)
-        if item is None or self._closing:
+        if item is None or self._closing or item.data(Qt.ItemDataRole.UserRole) in self.generators.entries:
             return
         try:
             session = self.manager.get(item.data(Qt.ItemDataRole.UserRole))
@@ -2088,10 +2213,37 @@ class MainWindow(QMainWindow):
             item.setText(f"{view.channel_name}   {mode}\n{v}    {i}")
         item.setSizeHint(QSize(0, 55))
 
+    def _update_generator_card(self, item, entry):
+        state = entry.snapshot.state
+        status, kind = ("Busy", "busy") if entry.busy else (
+            ("Output ON", "on") if state.output_enabled else ("Output OFF", "off"))
+        # Setpoint information only, never measured PSU voltage/current.
+        item.setData(INTERFACE_ROLE, "RS-232")
+        settings = state.settings
+        level = (f"{settings.offset_v:.4g} V DC" if settings.waveform.value == "DC"
+                 else f"{settings.amplitude_vpp:.4g} Vpp")
+        data = ("33250A", entry.port, status, kind, level, "")
+        if item.data(DEVICE_ROLE) != data:
+            item.setData(DEVICE_ROLE, data)
+        item.setData(Qt.ItemDataRole.ToolTipRole, "Requested signal: " + describe(state.settings))
+        item.setText(f"33250A\n{entry.port} · RS-232\n{status}")
+        item.setSizeHint(QSize(0, 83))
+
+    def _update_main_card(self, item, port):
+        entry = self.generators.entries.get(port)
+        if entry is not None:
+            self._update_generator_card(item, entry)
+        else:
+            self._update_device_card(item, self._snapshots[port])
+
     def _reconcile_devices(self, snapshots):
-        ready = tuple(s.port for s in snapshots if s.status == SessionStatus.READY)
+        ready = (tuple(s.port for s in snapshots if s.status == SessionStatus.READY)
+                 + tuple(port for port, entry in self.generators.entries.items() if entry.ready))
         rows = []
         for port in ready:
+            if port in self.generators.entries:
+                rows.append((port, None, False))
+                continue
             owner = self.manager.get(port)
             views = getattr(owner, "channel_views", ())
             if views:
@@ -2123,7 +2275,7 @@ class MainWindow(QMainWindow):
                         self._update_channel_card(item, view)
                     else:
                         item.setSizeHint(QSize(0, 83))
-                        self._update_device_card(item, self._snapshots[port])
+                        self._update_main_card(item, port)
                     self.devices.addItem(item)
                 self._device_ports = ready
                 self._device_rows = rows
@@ -2141,12 +2293,15 @@ class MainWindow(QMainWindow):
                 if channel:
                     self._update_channel_card(item, self.manager.get(port).channel_view(channel))
                 else:
-                    self._update_device_card(item, self._snapshots[port])
+                    self._update_main_card(item, port)
             self._fit_devices_height()
         self.empty_devices.setVisible(not ready)
         self.connection_count.setText(f"{len(ready)} device{'s' if len(ready) != 1 else ''} connected")
         if rebuilding:
+            was_generator = self._selected_generator is not None
             self._selection_changed()
+            if was_generator != (self._selected_generator is not None):
+                self._user_device_selection()
 
     def _fit_devices_height(self):
         height = min(310, max(82, sum(self.devices.item(i).sizeHint().height()+3
@@ -2168,6 +2323,7 @@ class MainWindow(QMainWindow):
         if self._ethernet_future is None:
             self._ethernet_result_visible = False
             self.ethernet_status.hide()
+        self.generators.errors.clear()
         for s in self.manager.snapshots():
             if s.status == SessionStatus.ERROR:
                 self._dismissed_errors[s.port] = self.manager.get(s.port)
@@ -2179,10 +2335,19 @@ class MainWindow(QMainWindow):
             SessionStatus.CONNECTING, SessionStatus.DISCONNECTING, SessionStatus.ERROR)
             and not (s.status == SessionStatus.ERROR
                      and self._dismissed_errors.get(s.port) is self.manager.get(s.port))}
+        for port, snap in self.generators.errors.items():
+            if port not in active and port not in self._device_ports:
+                active[port] = snap
+        for port, entry in self.generators.entries.items():
+            if not entry.ready:
+                active[port] = entry.task_snapshot()
+            else:
+                active.pop(port, None)
         for port in list(self._tasks):
             if port not in active:
                 widget = self._tasks.pop(port)
                 self.task_layout.removeWidget(widget)
+                widget.hide()
                 widget.deleteLater()
         for port, snap in active.items():
             if port not in self._tasks:
@@ -2337,6 +2502,7 @@ class MainWindow(QMainWindow):
                 self._notify(f"{port} · {pending.action} completed{suffix}.")
 
     def tick(self):
+        self.generators.tick()
         snapshots = self.manager.snapshots()
         self._snapshots = {s.port: s for s in snapshots}
         for s in snapshots:
@@ -2394,7 +2560,7 @@ class MainWindow(QMainWindow):
                 self._notify("OUTPUT OFF NOT VERIFIED. Check physical output before closing.", True)
             else:
                 QTimer.singleShot(0, self.close)
-        if (self._closing and self._ethernet_future is None
+        if (self._closing and self._ethernet_future is None and not self.generators.entries
                 and not any(self.manager.get(s.port).alive for s in snapshots)):
             self.manager.activity_log.stop()
             if not self.manager.activity_log.alive:
@@ -2494,6 +2660,11 @@ class MainWindow(QMainWindow):
 
     def _render_selected(self):
         self._update_disconnect_button()
+        entry = self._selected_generator
+        if entry is not None and entry.ready:
+            self.stack.setCurrentWidget(entry.scroll)
+            self.plot.bind(None)
+            return
         session = self._session()
         if session is None or session.snapshot.status != SessionStatus.READY:
             self.stack.setCurrentIndex(0)
@@ -3058,6 +3229,9 @@ class MainWindow(QMainWindow):
         super().resizeEvent(event)
         if hasattr(self, "controls_layout"):
             self._fit_control_cards()
+        if hasattr(self, "generators"):
+            for entry in self.generators.entries.values():
+                entry.panel.fit_width(self.width()-230)
         if hasattr(self, "metrics"):
             size = 17 if self.width() < 900 else 20 if self.width() < self.DEFAULT_WIDTH else 25
             for value in self.metrics.values():
@@ -3112,6 +3286,7 @@ class MainWindow(QMainWindow):
         if self._runs_active():
             self._stop_runs()
         else:
+            self.generators.request_close()
             self.manager.request_close()
 
     def finish_app_quit(self):
@@ -3123,6 +3298,7 @@ class MainWindow(QMainWindow):
                 result = dialog.stop_and_wait()
                 if result is not None and result.off_results and not result.off_verified:
                     print("OUTPUT OFF NOT VERIFIED. Check physical output.", file=sys.stderr)
+        self.generators.finish()
         self.manager.close()
 
     def _dispose_graphs(self):
@@ -3151,7 +3327,7 @@ class MainWindow(QMainWindow):
             self._notify("Stopping output profiles and sequences before closing...")
             event.ignore()
             return
-        active = (self._ethernet_future is not None or self.manager.activity_log.alive
+        active = (bool(self.generators.entries) or self._ethernet_future is not None or self.manager.activity_log.alive
                   or any(self.manager.get(s.port).alive for s in self.manager.snapshots()))
         self._closing = True
         if self.theme_settings is not None:
@@ -3163,6 +3339,7 @@ class MainWindow(QMainWindow):
         if self._sequence_dialog is not None:
             self._sequence_dialog.close()
         self.port_timer.stop()
+        self.generators.request_close()
         self.manager.request_close()
         for widget in (self.interface_selector, self.ports, self.ethernet_host, self.ethernet_port,
                        self.connect_button, self.ethernet_connect_button, self.refresh_button,

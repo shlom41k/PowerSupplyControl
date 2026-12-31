@@ -5,6 +5,49 @@ All notable changes to **PowerSupplyControl** are documented in this file.
 Public releases use Semantic Versioning (MAJOR.MINOR.PATCH). The stage numbers
 below identify internal development milestones, not public release versions.
 
+## [1.6.0] — 2026-12-30
+
+### Added
+
+- Hardware-validated Agilent 33250A function/arbitrary waveform generator
+  in the main Devices workspace via the dedicated Generator (RS-232)
+  connection interface. Independent per-port settings and reservations,
+  mixed PSU/generator use, Say BEEP, Read error and SCPI trace.
+- Compact generator editor with frequency/period, voltage entry modes,
+  waveform-specific controls, output state, Sync/polarity, Continuous,
+  Burst, Sweep, AM/FM/FSK, BUS trigger and calculated waveform preview.
+- Four hardware configuration slots, with non-destructive catalog refresh,
+  OFF-only Set/Save/Recall and verified output state.
+- Built-in and stored ARB selection, normalized custom sample/control-point
+  editor with CSV import/export (2–65536 samples), protected VOLATILE
+  upload, ARB carrier in supported advanced modes, and persistent ARB
+  Copy/Delete/Refresh. Named entries are never silently overwritten or
+  deleted; active/ON deletion is blocked and the resulting catalog verified.
+- Isolated generator demonstration mode, simulated SCPI/GUI regression
+  tests, and generator panel/ARB smoke coverage for the packaged application.
+
+### Changed
+
+- Optimize generator Continuous Set using verified deltas, avoid repeat
+  upload of an unchanged local ARB, and reduce memory queries while
+  retaining active setting readback and error/status checks.
+- Release version 1.6.0 in the application and Windows resource metadata.
+- README and supported-instrument table updated for the new interface.
+
+### Validation and scope
+
+- Project owner accepted the real 33250A integration through final
+  development Stage 4.5 (1.6.0-dev.14). The tested firmware was
+  1.05-1.01-1.00-03-1 with RS-232 115200 8N1 and Modem handshake.
+- Generator previews are calculated; actual analog output, undocumented
+  settings and other generator models are not claimed to be supported.
+  Output Profiles and Power Sequencing remain PSU-only.
+- No production driver or GUI behavior changes from the accepted dev.14
+  in the final source package. Native Windows build and CI acceptance are
+  pending; see RELEASE_1_6_0.md for release checks.
+
+Development details: STAGE_1_6_*.md (Stages 1–4.5).
+
 ## [1.5.0] — 2026-12-29
 
 ### Added

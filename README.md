@@ -5,18 +5,20 @@
 
 # Power Supply Control
 
-**PowerSupplyControl** is a Windows desktop application for controlling, monitoring and recording data from Agilent / HP / Keysight and FNIRSI programmable DC power supplies via RS-232, Ethernet (SCPI) and USB (DPS-150 binary protocol).
+**PowerSupplyControl** is a Windows desktop application for controlling Agilent / HP / Keysight and FNIRSI programmable DC power supplies and the Agilent 33250A function/arbitrary waveform generator via RS-232, Ethernet (SCPI) and USB (DPS-150 binary protocol).
 
-One workspace provides independent control of multiple instruments, automated power scenarios and analysis of voltage, current and power over time.
+One workspace provides independent instrument control, power-supply automation and measurement analysis, plus a calculated signal preview for the generator.
 
-**Version:** 1.5.0 · **Platform:** Windows · **Python:** 3.14 (CI), 3.15 (optional local build)
+**Version:** 1.6.0 · **Platform:** Windows · **Python:** 3.14 (CI), 3.15 (optional local build)
 
 
 ## Main window
 
 <div align="center">
-  <img src="./data/main.png" alt="PowerSupplyControl main window">
+  <img src="./data/main.png" alt="PowerSupplyControl main window with simulated instruments">
 </div>
+
+*Main window with simulated PSU and generator; waveform preview is calculated.*
 
 
 ## Main features
@@ -42,6 +44,19 @@ One workspace provides independent control of multiple instruments, automated po
 - Supports Output Profiles and Power Sequencing with other instrument families, including graph recording and verified shutdown.
 
 Full control was tested with **FW V1.2 / DF V1.0**. Other firmware combinations are not assumed compatible; threshold writes, preset control and automated profiles are gated by the identified firmware.
+
+</details>
+
+<details><summary><b><i>Agilent 33250A function / arbitrary waveform generator:</i></b></summary>
+
+- Connect via **Generator** → COM port. Dedicated, persisted RS-232 settings; tested configuration: 115200 baud, 8N1, DTR/DSR on the PC and Modem handshake on the instrument. Default port settle 800 ms, SCPI delay 100 ms, timeout 3 s and polling delay 500 ms.
+- Select Sine, Square, Ramp, Pulse, Noise, DC or Arbitrary. Set frequency/period, amplitude/offset or high/low levels, applicable timing parameters, High Z / 50 Ω load, output, Sync and polarity. **Set/Get**, **Say BEEP** and **Read error**.
+- **Signal mode:** Continuous, Burst (N Cycle/Gated), Linear/Log Sweep and internal/external AM, FM, FSK; trigger settings and BUS Trigger when applicable. Only compatible waveform/mode combinations are enabled.
+- **Waveform preview** shows a calculated signal, not acquired output voltage. Built-in ARB previews are approximate; unknown stored samples have no invented curve.
+- **Custom ARB:** edit samples or control points, import/export normalized sample CSV (2–65536 samples), then upload to VOLATILE. Replacing existing VOLATILE requires confirmation. Five built-in and named device-memory forms can be selected. ARB can also be used as the carrier in Burst, Sweep and modulation.
+- **ARB memory:** four named nonvolatile slots; Copy… stores the active verified VOLATILE form under a new name; Delete removes only the selected named form with confirmation; Refresh reads the catalog. Built-ins cannot be deleted; existing names are not overwritten. Deletion is permanent and may invalidate a referencing saved configuration.
+- **Saved configurations:** four hardware slots. Connect/Refresh read the catalog without recall. Set/Save/Recall require OUTPUT OFF; Recall may briefly energize the output, so disconnect load and signal/control wiring before confirming. Save a custom ARB under a persistent name before saving its configuration.
+- Independent generator sessions coexist with PSU sessions. Polling reads the output flag; Get reads full settings. Generator output is not measured by this software, and Output Profiles/Power Sequencing remain PSU-only.
 
 </details>
 
@@ -88,7 +103,7 @@ Peak-preserving display reduction is used for large live recordings; offline ana
 - N5700: configurable UNREGULATED (UNR) supervision with startup timeout (default 500 ms) and retry delay (20 ms); confirmed settings persist for a valid serial number.
 - Latched **TRIPPED** status, recorded protection events and explicit reset before re-enabling. Clear hardware trips at the instrument.
 
-> **Important:** Software protection is sampled, not an emergency stop or guaranteed hardware shutdown time. SCPI memory Recall / Refresh (including auto-refresh) may briefly energize the output; disconnect loads and external control wiring first. Final 0 V / 0.1 A settings do not prevent such transients. Normal Disconnect and exit release manual instrument control **without automatically switching a manually enabled output OFF**. Active profiles/sequences request and verify OFF on shutdown, but communication failure can prevent confirmation. Always verify the physical output and use appropriate independent hardware protection.
+> **Important:** Software protection is sampled, not an emergency stop or guaranteed hardware shutdown time. PSU SCPI memory Recall / Refresh (including auto-refresh), and generator Recall, may briefly energize the output; disconnect loads and external control wiring first. Final PSU 0 V / 0.1 A settings do not prevent such transients. Normal Disconnect and exit release manual instrument control **without automatically switching a manually enabled output OFF**. Active profiles/sequences request and verify OFF on shutdown, but communication failure can prevent confirmation. Always verify the physical output and use appropriate independent hardware protection.
 
 Check loads, setpoints and protection before RUN. Saved profiles/scenarios do not contain connection addresses or safety confirmation and do not energize outputs when loaded.
 
@@ -116,6 +131,7 @@ Logging preferences persist; graph CSV exports contain the recorded measurement 
 | E363xA | RS-232 | E3632A, E3633A, E3634A | **E3634A** |
 | N5700 | Ethernet | N5741A–N5752A, N5761A–N5772A (24 models) | **N5767A** |
 | FNIRSI DPS | USB | DPS-150 (FW V1.2 / DF V1.0) | **DPS-150** |
+| Agilent function / ARB generator | RS-232 (Generator) | 33250A | **33250A** |
 
 The listed bench-tested models were verified during development; other registered models have not been individually tested. Capabilities, ranges and memory slots depend on the model. N5700 uses raw TCP SCPI (port **5025** by default), with always-active hardware OVP, optional CC-trip OCP and no memory controls. UART remains reserved for future support.
 
@@ -137,7 +153,7 @@ The listed bench-tested models were verified during development; other registere
 
 ## Running from source
 
-Use 64-bit Python 3.14 on Windows. Replace `<repository-url>` with the GitLab clone URL and run in PowerShell:
+Use 64-bit Python 3.14 on Windows. Replace `<repository-url>` with the GitLab or GitHub clone URL and run in PowerShell:
 
 ```powershell
 git clone <repository-url> PowerSupplyControl
@@ -147,7 +163,7 @@ py -3.14 -m venv .venv
 .\.venv\Scripts\python.exe .\src\gui_main.py
 ```
 
-Reuse an existing compatible virtual environment if available. Choose RS-232, Ethernet or USB, select the COM port or enter the IP address, then click **Connect**.
+Reuse an existing compatible virtual environment if available. Choose RS-232, Ethernet, USB or Generator, select the COM port or enter the IP address, then click **Connect**.
 
 <details><summary><b><i>RS-232 adapter compatibility:</i></b></summary>
 
@@ -163,9 +179,17 @@ Try E3645A (COM35), E3634A (COM37), E3648A (COM39), N5767A (Ethernet) and DPS-15
 .\.venv\Scripts\python.exe .\src\gui_main.py --demo
 ```
 
+For an isolated 33250A simulator (no physical ports), use:
+
+```powershell
+.\.venv\Scripts\python.exe .\src\gui_main.py --generator-demo
+```
+
+For optional SCPI diagnostic logging with real generator connections, use `--generator-trace`.
+
 ## Building the desktop application
 
-The build accepts Python 3.14 or 3.15 with compatible dependencies. GitLab CI uses 3.14.
+The build accepts Python 3.14 or 3.15 with compatible dependencies. GitLab CI and GitHub Actions use 3.14.
 
 ```powershell
 .\.venv\Scripts\python.exe -m pip install -r requirements-build.txt
@@ -179,7 +203,10 @@ The standalone executable is saved to:
 dist/PowerSupplyControl.exe
 ```
 
-The target PC does not need Python. Use a writable application directory and install the appropriate USB driver if required. GitLab CI runs the tests, builds the EXE and executes an isolated smoke test with RS-232, Ethernet and USB simulators.
+The target PC does not need Python. Use a writable application directory and install the appropriate USB driver if required. Both CI workflows run the tests, build the EXE and execute an isolated smoke test with RS-232, Ethernet and USB simulators and a synthetic 33250A panel/ARB memory snapshot.
+
+
+CI configuration: `.gitlab-ci.yml` (GitLab) and `.github/workflows/build.yml` (GitHub). The GitHub workflow runs on pushes to `main` / `master`, tags or manual dispatch. Download the successful build from **Actions → workflow run → Artifacts** (28-day retention, subject to repository policy).
 
 
 ## Version history

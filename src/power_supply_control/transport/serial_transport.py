@@ -40,12 +40,66 @@ class SerialSettings:
                 raise ValueError("Timeouts must be finite and positive.")
 
 
+@dataclass(frozen=True, slots=True)
+class GeneratorSerialSettings:
+    """33250A settings; never relax the E-series SerialSettings validation."""
+    port: str
+    baudrate: int = 115200
+    bytesize: int = 8
+    parity: str = "N"
+    stopbits: int = 1
+    timeout: float = 3.0
+    write_timeout: float = 3.0
+    handshake: str = "None"
+    port_settle_ms: int = 0
+    remote_settle_ms: int = 0
+    scpi_delay_ms: int = 0
+    polling_delay_ms: int = 500
+
+    BAUD_RATES = (300, 600, 1200, 2400, 4800, 9600, 19200, 38400, 57600, 115200)
+    HANDSHAKES = ("None", "DTR/DSR", "RTS/CTS", "XON/XOFF")
+
+    def __post_init__(self):
+        if not isinstance(self.port, str) or not self.port.strip():
+            raise ValueError("Port must not be empty.")
+        if type(self.baudrate) is not int or self.baudrate not in self.BAUD_RATES:
+            raise ValueError("Unsupported 33250A baud rate.")
+        if (self.bytesize, self.parity) not in ((8, "N"), (7, "E"), (7, "O")) or self.stopbits != 1:
+            raise ValueError("Use 8N1, 7E1 or 7O1 for the generator.")
+        if self.handshake not in self.HANDSHAKES:
+            raise ValueError("Unsupported handshake.")
+        for value in (self.timeout, self.write_timeout):
+            if isinstance(value, bool) or not isinstance(value, (int, float)) or not isfinite(value) or not .1 <= value <= 30:
+                raise ValueError("Timeouts must be 0.1–30 s.")
+        for field, low, high in (("port_settle_ms", 0, 5000), ("remote_settle_ms", 0, 5000),
+                                 ("scpi_delay_ms", 0, 1000), ("polling_delay_ms", 100, 10000)):
+            value = getattr(self, field)
+            if type(value) is not int or not low <= value <= high:
+                raise ValueError(f"{field} must be an integer from {low} to {high} ms.")
+
+    @property
+    def dsrdtr(self):
+        return self.handshake == "DTR/DSR"
+
+    @property
+    def rtscts(self):
+        return self.handshake == "RTS/CTS"
+
+    @property
+    def xonxoff(self):
+        return self.handshake == "XON/XOFF"
+
+    @property
+    def framing(self):
+        return f"{self.bytesize}{self.parity}{self.stopbits}"
+
+
 class SerialTransport(Transport):
     """One connection; serialize queries and invalidate it after framing errors."""
 
     MAX_RESPONSE_BYTES = 4096
 
-    def __init__(self, settings: SerialSettings, *, serial_factory=None):
+    def __init__(self, settings: SerialSettings | GeneratorSerialSettings, *, serial_factory=None):
         self.settings = settings
         self._factory = serial_factory
         self._serial = None
@@ -75,7 +129,8 @@ class SerialTransport(Transport):
                     port=None, baudrate=s.baudrate, bytesize=s.bytesize,
                     parity=s.parity, stopbits=s.stopbits, timeout=min(0.05, s.timeout),
                     write_timeout=s.write_timeout, dsrdtr=s.dsrdtr,
-                    xonxoff=False, rtscts=False,
+                    xonxoff=s.xonxoff if isinstance(s, GeneratorSerialSettings) else False,
+                    rtscts=s.rtscts if isinstance(s, GeneratorSerialSettings) else False,
                 )
                 self._serial.port = s.port
                 self._serial.open()
@@ -150,19 +205,27 @@ class SerialTransport(Transport):
             if command.strip().upper() == "SYST:REM" and self.settings.remote_settle_ms:
                 self._remote_ready = self._last_completed + self.settings.remote_settle_ms / 1000
 
+    def _response_timeout(self, command: str) -> float:
+        return self.settings.timeout
+
     def query(self, command: str) -> str:
         payload = self._encode(command)
         # Accept one optional numeric slot or SCPI bound (MIN/MAX and long forms).
         # E.g. MEM:STAT:NAME? 1, VOLT:PROT? MIN, CURR:PROT? MAX.
         # Keep compound SCPI lines, extra arguments and injected commands out.
-        if not re.fullmatch(r"\*?[A-Za-z][A-Za-z0-9:]*\?(?: +(?:[0-9]+|MIN(?:IMUM)?|MAX(?:IMUM)?))?",
-                            command.strip(), flags=re.ASCII | re.IGNORECASE):
-            raise ValueError("Expected a simple SCPI query with at most one numeric, MIN or MAX argument.")
+        simple = re.fullmatch(r"\*?[A-Za-z][A-Za-z0-9:]*\?(?: +(?:[0-9]+|MIN(?:IMUM)?|MAX(?:IMUM)?))?",
+                              command.strip(), flags=re.ASCII | re.IGNORECASE)
+        # Named ARB attributes are the only additional string arguments.
+        arb_attr = isinstance(self.settings, GeneratorSerialSettings) and re.fullmatch(
+            r"DATA:ATTR:(?:POIN|PTP|AVER|CFAC)\? [A-Z][A-Z0-9_]{0,11}",
+            command.strip(), flags=re.ASCII | re.IGNORECASE)
+        if not (simple or arb_attr):
+            raise ValueError("Expected a simple SCPI query with a permitted argument.")
         with self._lock:
             ser = self._require_serial()
             self._pace(command)
             self._write(payload)
-            deadline = monotonic() + self.settings.timeout
+            deadline = monotonic() + self._response_timeout(command)
             received = bytearray()
             try:
                 while len(received) < self.MAX_RESPONSE_BYTES:

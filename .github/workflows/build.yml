@@ -1,0 +1,92 @@
+name: Build Windows EXE
+
+on:
+  push:
+    branches:
+      - master
+      - main
+    tags:
+      - '**'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  PIP_DISABLE_PIP_VERSION_CHECK: '1'
+  PYTHONUTF8: '1'
+
+jobs:
+  build_windows:
+    name: Windows x64 / Python 3.14
+    runs-on: windows-2025
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: pwsh
+    env:
+      QT_QPA_PLATFORM: 'offscreen:configfile=ci/offscreen-screen.json'
+      QT_FORCE_STDERR_LOGGING: '1'
+      QT_QPA_FONTDIR: ${{ github.workspace }}\ci\fonts
+
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Set up Python 3.14
+        uses: actions/setup-python@v7
+        with:
+          python-version: '3.14'
+          architecture: x64
+
+      - name: Install dependencies
+        run: |
+          $ErrorActionPreference = 'Stop'
+          python -c "import sys; print(sys.version); assert sys.version_info[:2] == (3, 14)"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -m venv .venv
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $py = Join-Path $PWD '.venv\Scripts\python.exe'
+          & $py -m pip install -r requirements-build.txt
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Run automated tests
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $py = Join-Path $PWD '.venv\Scripts\python.exe'
+          & $py -X faulthandler -u -m unittest discover -s tests -v
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Build standalone EXE
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $py = Join-Path $PWD '.venv\Scripts\python.exe'
+          & $py build.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Smoke test packaged application
+        env:
+          QT_QPA_PLATFORM: offscreen
+        run: |
+          $ErrorActionPreference = 'Stop'
+          # Same simulator-only packaged-app check as GitLab CI.
+          $exe = (Resolve-Path 'dist\PowerSupplyControl.exe').Path
+          $process = Start-Process -FilePath $exe -ArgumentList '--smoke-test' -PassThru
+          if (-not $process.WaitForExit(120000)) {
+            Stop-Process -Id $process.Id -Force -ErrorAction SilentlyContinue
+            throw 'Packaged application smoke test timed out.'
+          }
+          if ($process.ExitCode -ne 0) {
+            throw "Packaged application smoke test failed: $($process.ExitCode)"
+          }
+          Get-Item $exe | Select-Object Name, Length, VersionInfo
+
+      - name: Upload Windows EXE
+        uses: actions/upload-artifact@v7
+        with:
+          name: PowerSupplyControl_${{ github.sha }}
+          path: dist/PowerSupplyControl.exe
+          if-no-files-found: error
+          retention-days: 28
